@@ -5,6 +5,21 @@ from cap_reward_shaped_runs import evaluation_jobs,try_evaluation_lock,pending_c
 
 
 class EvaluationSchedulingTests(unittest.TestCase):
+    def test_parent_continuing_past_fork_does_not_supply_branch_results(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from cap_reward_shaped_runs import checkpoints,inherited_checkpoints
+        with TemporaryDirectory() as root:
+            parent,branch=(Path(root)/name for name in ('parent','branch'))
+            for run,step in ((parent,10),(parent,20),(parent,40),(branch,30)):
+                checkpoint=run/'files/policies'/str(step)
+                checkpoint.mkdir(parents=True)
+                (checkpoint/'_METADATA').touch()
+            inherited=inherited_checkpoints([parent],parent/'files/policies/20')
+            own=checkpoints([branch])
+            self.assertEqual(set(inherited|own),{10,20,30})
+            self.assertEqual(own[max(own)],branch/'files/policies/30')
+
     def test_deferred_checkpoints_are_evaluated_in_order_after_training(self):
         targets=[('10m',10,1.),('25m',25,1.),('50m',50,1.)]
         available={10:'first',25:'second',100:'final'}

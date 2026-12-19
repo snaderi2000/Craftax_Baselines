@@ -1,0 +1,18 @@
+{
+  "ppo_reference": "rare_branch_search_200m_transformer.json",
+  "world_seed": 13101,
+  "replay_rollouts": 8,
+  "world_updates_per_rollout": 4,
+  "world_batch": 128,
+  "world_lr": 0.0003,
+  "arms": {
+    "surprise": [
+      0,
+      1,
+      2,
+      3
+    ]
+  },
+  "surprise_candidates": 256,
+  "surprise_targeted": 32
+}

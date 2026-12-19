@@ -1,11 +1,13 @@
 """Configure once, then prepare, smoke-test, or launch a Classic PPO study."""
-import argparse,hashlib,json,secrets,shutil,subprocess,time
+import argparse,hashlib,json,os,secrets,shutil,subprocess,time
 from pathlib import Path
 from ppo_experiment_config import Experiment
 from run_reward_shaped_architectures import ROOT,PYTHON,write_json,inference_config,environment,summarize,checkpoint_ready
 
 SOURCES=('ppo_experiment_config.py','run_ppo_study.py','ppo.py','ppo_rnn_og.py','wrappers.py',
-    'models/actor_critic.py','models/conditioned_symbolic.py','training_time_limit.py',
+    'models/actor_critic.py','models/conditioned_symbolic.py','models/scratch_action_effects.py','training_time_limit.py',
+    'models/short_interaction_planner.py','models/craftax_transition_program.py','models/all_action_search.py',
+    'models/ppo_mechanics_guidance.py','models/ppo_mechanics_rules.json',
     'cap_reward_shaped_runs.py','run_reward_shaped_architectures.py','evaluate_reward_shaped_ppo.py',
     'smoke_reward_shaped_ppo.py','test_reward_shaped_spatial.py','test_rnn_death_penalty.py',
     'symbolic_landmarks.py','symbolic_map_memory.py','test_symbolic_map_memory.py','fixed_world_seeds.py','test_fixed_world_seeds.py',
@@ -17,7 +19,7 @@ SOURCES=('ppo_experiment_config.py','run_ppo_study.py','ppo.py','ppo_rnn_og.py',
     'models/sru_gru.py','test_sru_gru.py','models/sru_map_reconstruction.py','test_sru_map_reconstruction.py',
     'symbolic_survival_map.py','test_symbolic_survival_map.py','recovery_resets.py','collect_recovery_bank.py',
     'models/actor_critic_neural_map.py','symbolic_neural_map.py','test_neural_map.py',
-    'failure_seed_replay.py','test_failure_seed_replay.py',
+    "failure_seed_replay.py","test_failure_seed_replay.py","collect_sru_practice_bank.py","test_sru_practice.py",
     'network_idbd.py','aux_prediction.py','transition_contrast.py','experiments/paired_ppo_study.py',
     'models/one_step_search.py','models/replay_q.py','models/looped_symbolic_world.py','test_looped_symbolic_world.py')
 
@@ -55,13 +57,19 @@ def prepare(spec,study):
         'Preparation does not start GPU jobs. Launch requires smoke validation matching both this configuration and the current source hashes. For a new reward parameter or architecture, edit the config and repeat prepare/smoke/launch. Live studies are never overwritten.','']))
 
 
+class DeviceBusy(RuntimeError):
+    pass
+
+
 def require_free(gpu):
     if not isinstance(gpu,int):
         for device in gpu:require_free(device)
         return
     free=int(subprocess.check_output(['nvidia-smi','--id',str(gpu),'--query-gpu=memory.free',
         '--format=csv,noheader,nounits'],text=True).strip())
-    if free<14000:raise RuntimeError(f'GPU {gpu} is occupied; choose a free device or explicitly replace its job')
+    required=int(os.environ.get('CRAFTAX_MIN_FREE_GPU_MIB',14000))
+    if required<=0:raise ValueError('CRAFTAX_MIN_FREE_GPU_MIB must be positive')
+    if free<required:raise DeviceBusy(f'GPU {gpu} is occupied; {free} MiB free, {required} MiB required')
 
 
 def call_logged(command,gpu,path):
@@ -90,6 +98,8 @@ def smoke(spec,study,gpu_override=None,gpus_override=None):
         call_logged([PYTHON,'-m','unittest','-v','test_symbolic_motion_inputs'],gpu,attempt/'motion_inputs_tests.log')
     if spec.ppo.sru_gru:
         call_logged([PYTHON,'-m','unittest','-v','test_sru_gru'],gpu,attempt/'sru_gru_tests.log')
+    if spec.ppo.sru_practice_bank:
+        call_logged([PYTHON,'-m','unittest','-v','test_sru_practice'],gpu,attempt/'sru_practice.log')
     if spec.ppo.sru_failure_replay:
         call_logged([PYTHON,'-m','unittest','-v','test_failure_seed_replay'],gpu,attempt/'failure_seed_tests.log')
     if spec.ppo.sru_map_coef:
@@ -176,7 +186,8 @@ def launch(spec,study):
         previous_run=str(checkpoint.parents[2]) if checkpoint else None
         write_json(out/'time_budget_plan.json',dict(architecture=job.name,original_start_time=start,
             overall_deadline=deadline,training_deadline=train_deadline,resume_checkpoint=str(checkpoint) if checkpoint else None,
-            previous_local_run=previous_run,wandb_run_id=secrets.token_hex(4),wandb_resume='allow',
+            previous_local_run=previous_run,wandb_run_id=spec.resume_wandb_run_id or secrets.token_hex(4),
+            wandb_resume='must' if spec.resume_wandb_run_id else 'allow',
             command=command,fresh_training=metadata["fresh_training"],local_policy_init=metadata.get("local_policy_init")))
     for name in SOURCES:
         target=study/'source_snapshot'/name;target.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(ROOT/name,target)
@@ -201,7 +212,7 @@ def resolve_queued_resume(spec):
         if int(checkpoint.name)>=spec.budget.max_steps:
             raise ValueError('Source already meets or exceeds continuation target')
         return spec.to_dict()
-    if not spec.resume_after:raise ValueError('No resume_after dependency configured')
+    if not spec.resume_after:return spec.to_dict()
     progress=json.loads((Path(spec.resume_after)/'progress.json').read_text())
     if progress.get('state') in ('failed','error'):
         raise RuntimeError('Source failed; no continuation was launched')
@@ -231,24 +242,32 @@ def queue_worker(study):
                 status('waiting_for_source',source_state=progress.get('state'),
                     latest_source_checkpoint=progress.get('latest_checkpoint'),target_total_steps=spec.budget.max_steps)
                 time.sleep(10)
-        config=study/'resolved_continuation.json';write_json(config,resolved)
+        config=study/('resolved_continuation.json' if resolved['resume_from'] else 'resolved_fresh_run.json')
+        write_json(config,resolved)
         continuation=Experiment.load(config)
         source=resolved['resume_from']
-        while True:
-            try:
-                for job in continuation.architectures:
-                    require_free(job.training_devices);require_free(job.evaluation_gpu)
-                break
-            except RuntimeError as error:
-                status('waiting_for_devices',resume_checkpoint=source,detail=str(error));time.sleep(10)
         for action in ('smoke','launch'):
-            status('validating' if action=='smoke' else 'launching',resume_checkpoint=source,
-                   resolved_config=str(config),target_total_steps=continuation.budget.max_steps)
-            command=[PYTHON,'-u',str(ROOT/'run_ppo_study.py'),'--config',str(config),'--out',str(study),'--'+action]
-            with (study/f'queue_{action}.log').open('a') as log:
-                result=subprocess.run(command,cwd=ROOT,env=environment(continuation.architectures[0].training_devices),
-                    stdout=log,stderr=subprocess.STDOUT)
-            if result.returncode:raise RuntimeError(f'Continuation {action} failed; see queue_{action}.log')
+            while True:
+                try:
+                    from cap_reward_shaped_runs import try_evaluation_lock
+                    for job in continuation.architectures:
+                        for gpu in set((*job.training_devices, job.evaluation_gpu)):
+                            require_free(gpu)
+                            lock = try_evaluation_lock(gpu)
+                            if lock is None:raise DeviceBusy(f'GPU {gpu} is reserved by another study')
+                            lock.close()
+                except DeviceBusy as error:
+                    status('waiting_for_devices',resume_checkpoint=source,detail=str(error));time.sleep(10)
+                    continue
+                status('validating' if action=='smoke' else 'launching',resume_checkpoint=source,
+                       resolved_config=str(config),target_total_steps=continuation.budget.max_steps)
+                command=[PYTHON,'-u',str(ROOT/'run_ppo_study.py'),'--config',str(config),'--out',str(study),'--'+action]
+                with (study/f'queue_{action}.log').open('a') as log:
+                    result=subprocess.run(command,cwd=ROOT,env=environment(continuation.architectures[0].training_devices),
+                        stdout=log,stderr=subprocess.STDOUT)
+                if result.returncode==75:continue
+                if result.returncode:raise RuntimeError(f'Queued {action} failed; see queue_{action}.log')
+                break
         job=continuation.architectures[0]
         plan=json.loads((study/job.name/'time_budget_plan.json').read_text())
         status('launched',resume_checkpoint=source,target_total_steps=continuation.budget.max_steps,
@@ -259,7 +278,6 @@ def queue_worker(study):
 
 
 def queue(spec,study):
-    if not (spec.resume_after or spec.resume_from):raise ValueError('--queue requires resume_after or resume_from')
     if spec.resume_from:resolve_queued_resume(spec)
     if (study/'queue_manifest.json').exists() or (study/'launch_manifest.json').exists():
         raise FileExistsError(f'Continuation already queued or launched: {study}')
@@ -316,4 +334,8 @@ def main():
     else:print(f'Prepared only; no jobs launched: {study}',flush=True)
 
 
-if __name__=='__main__':main()
+if __name__=='__main__':
+    try:main()
+    except DeviceBusy as error:
+        print(error,flush=True)
+        raise SystemExit(75)

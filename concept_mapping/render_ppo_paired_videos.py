@@ -33,7 +33,11 @@ import jax.numpy as jnp
 import numpy as np
 import orbax.checkpoint as ocp
 from craftax.craftax_env import make_craftax_env_from_name
-from craftax.craftax_classic.constants import load_all_textures,Achievement,BlockType
+from craftax.craftax_classic.constants import Achievement,BlockType
+try:
+    from craftax.craftax_classic.constants import load_all_textures_given_size as load_all_textures
+except ImportError:
+    from craftax.craftax_classic.constants import load_all_textures
 
 
 def resolve_inputs(args):
@@ -288,7 +292,8 @@ def main():
     else:net=_init_network(cfg,env,ep)
     if (path/'default').is_dir():path=path/'default'
     params=ocp.PyTreeCheckpointer().restore(str(path))['params']
-    reset=jax.jit(env.reset);step_fn=jax.jit(env.step)
+    reset=jax.jit(lambda key: env.reset(key,ep))
+    step_fn=jax.jit(lambda key,state,action: env.step(key,state,action,ep))
     @jax.jit
     def policy(obs,key,hidden):
         if recurrent:
@@ -309,7 +314,7 @@ def main():
     for episode in range(args.episode_offset,args.episode_offset+args.episodes):
         key=jax.random.fold_in(jax.random.PRNGKey(args.seed),episode)
         key,rk,pk=jax.random.split(key,3)
-        obs,state=reset(rk,ep)
+        obs,state=reset(rk)
         initial_observation_sha256=hashlib.sha256(np.asarray(obs).tobytes()).hexdigest()
         hidden=initialize_recurrent_carry(1,cfg) if recurrent else jnp.zeros((1,0))
         kinds=('world',) if args.whole_map else ('annotated','clean')
@@ -333,7 +338,7 @@ def main():
             for t in range(args.max_steps):
                 action,value,pk,hidden=policy(obs,pk,hidden)
                 key,sk=jax.random.split(key)
-                next_obs,next_state,reward,terminal,_=step_fn(sk,state,action,ep)
+                next_obs,next_state,reward,terminal,_=step_fn(sk,state,action)
                 a=int(action);r=float(reward);v=float(value);done=bool(terminal)
                 if t%args.frame_stride==0:append(obs,state,a,r,done,v,t)
                 writer.writerow([t,_action_name(a),r,v,done])

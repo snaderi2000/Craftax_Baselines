@@ -109,6 +109,7 @@ class SymbolicMotionInputTests(unittest.TestCase):
         np.testing.assert_array_equal(obs[-2:], [1, 0])
         np.testing.assert_array_equal(simulator_state(state).player_position, expected.player_position)
 
+    @jax.default_matmul_precision('highest')
     def test_augmented_online_and_sequence_replay_match_and_motion_has_gradients(self):
         from ppo_rnn_og import ActorCriticRNN, ScannedRNN
         obs, state = self.initialize()

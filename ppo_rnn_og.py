@@ -68,12 +68,15 @@ class ScannedRNN(nn.Module):
     def __call__(self, carry, x):
         """Applies the module."""
         rnn_state = carry
-        ins, resets = x
+        ins, resets = x[:2]
         rnn_state = jnp.where(
             resets[:, np.newaxis],
             self.initialize_carry(ins.shape[0], ins.shape[1]),
             rnn_state,
         )
+        if len(x) == 4:
+            restore, saved = x[2:]
+            rnn_state = jnp.where(restore[:, None], saved, rnn_state)
         if self.spatial_gate:
             from models.sru_gru import spatial_multiplier
             scale = spatial_multiplier(ins)
@@ -95,7 +98,19 @@ def initialize_recurrent_carry(batch_size, config):
     if config.get('NEURAL_MAP_CHANNELS', 0):
         from models.actor_critic_neural_map import initialize_carry
         return initialize_carry(batch_size, config)
+    if config.get('WORLD_VIEW') == 'oracle_regions_16':
+        from symbolic_world_view import CACHE_WIDTH
+        return (ScannedRNN.initialize_carry(batch_size, config['LAYER_SIZE']),
+                jnp.zeros((batch_size, CACHE_WIDTH)))
     return ScannedRNN.initialize_carry(batch_size, config['LAYER_SIZE'])
+
+
+def apply_mechanics_guidance(logits, observations, mode):
+    if mode == 'none':
+        return logits
+    from models.ppo_mechanics_guidance import mechanics_proposal
+    # A recommendation multiplies its action odds by exp(1.5). PPO can override it.
+    return logits + 1.5 * mechanics_proposal(observations, mode)
 
 
 class ActorCriticRNN(nn.Module):
@@ -103,15 +118,29 @@ class ActorCriticRNN(nn.Module):
     config: Dict
 
     @nn.compact
-    def __call__(self, hidden, x, *, return_memory=False, features_only=False, stored_q=None, return_q=False, stored_world=None, return_world=False):
+    def __call__(self, hidden, x, *, return_memory=False, features_only=False, stored_q=None, return_q=False, stored_world=None, return_world=False, return_effects=False):
         if self.config.get('NEURAL_MAP_CHANNELS', 0):
             if return_memory:
                 raise ValueError('Recurrent sequence readout requires the standard GRU/SRU.')
             from models.actor_critic_neural_map import NeuralMapActorCritic
             return NeuralMapActorCritic(self.action_dim, self.config)(hidden, x)
         obs, dones = x
+        reset_history = ()
+        if self.config.get('SRU_PRACTICE_BANK'):
+            from symbolic_motion_inputs import BASE_OBSERVATION_SIZE, MOTION_INPUT_SIZE
+            local = BASE_OBSERVATION_SIZE + MOTION_INPUT_SIZE
+            if obs.shape[-1] == local + self.config['LAYER_SIZE'] + 1:
+                reset_history = (obs[..., -1].astype(bool), obs[..., local:-1])
+                obs = obs[..., :local]
+            elif obs.shape[-1] != local:
+                raise ValueError('Invalid SRU practice observation width')
         world = None
-        if self.config.get('WORLD_VIEW'):
+        oracle = self.config.get('WORLD_VIEW') == 'oracle_regions_16'
+        if oracle:
+            from symbolic_world_view import LOCAL, PeriodicRegionReader
+            hidden, cache = hidden
+            obs, snapshot = obs[..., :LOCAL], obs[..., LOCAL:]
+        elif self.config.get('WORLD_VIEW'):
             from symbolic_world_view import LOCAL, WorldReader
             world = WorldReader(self.config['LAYER_SIZE'],name='world_reader')(obs[...,LOCAL:])
             obs = obs[...,:LOCAL]
@@ -144,15 +173,38 @@ class ActorCriticRNN(nn.Module):
         if world is not None:
             embedding = embedding + world
         embedding = nn.relu(embedding)
+        placement = self.config.get('SRU_RESIDUAL_PLACEMENT')
+        if placement:
+            from models.sru_gru import SruResidualBlock
+        if placement == 'encoder':
+            embedding = SruResidualBlock(expansion=4, name='encoder_residual')(embedding)
+        if oracle:
+            cache, residual = PeriodicRegionReader(name='world_reader')(cache, embedding, snapshot)
+            embedding = embedding + residual
         observation_embedding = embedding
+        paper_heads = self.config.get('SRU_RESIDUAL_ACTOR_CRITIC', False)
+        if paper_heads:
+            embedding = nn.relu(nn.Dense(self.config['LAYER_SIZE'], name='memory_input')(
+                nn.LayerNorm(name='memory_input_norm')(embedding)))
 
         # Apply identically during rollout, PPO sequence replay and inference.
         # Keep the exact same GRU parameters for the no-history control.
         if self.config.get('RESET_GRU_EVERY_STEP', False):
             dones = jnp.ones_like(dones, dtype=bool)
-        rnn_in = (embedding, dones)
+        rnn_in = (embedding, dones, *reset_history)
         hidden, embedding = ScannedRNN(spatial_gate=self.config.get('SRU_GRU', False))(hidden, rnn_in)
+        if oracle:
+            hidden = (hidden, cache)
         memory_sequence = embedding
+        if paper_heads:
+            from models.sru_gru import ResidualDecisionHead
+            features = jnp.concatenate((observation_embedding, nn.relu(embedding)), axis=-1)
+            width = self.config['LAYER_SIZE']
+            logits = ResidualDecisionHead(width, self.action_dim, .01, name='actor_head')(features)
+            logits = apply_mechanics_guidance(logits, x[0], self.config.get('MECHANICS_GUIDANCE', 'none'))
+            value = ResidualDecisionHead(width, 1, 1., name='critic_head')(features)
+            outputs = hidden, distrax.Categorical(logits=logits), value[..., 0]
+            return (*outputs, memory_sequence) if return_memory else outputs
         if self.config.get('GRU_CONCAT_OBSERVATION', False):
             embedding = jnp.concatenate((observation_embedding, embedding), axis=-1)
 
@@ -170,6 +222,8 @@ class ActorCriticRNN(nn.Module):
             bias_init=constant(0.0),
         )(actor_mean)
         actor_mean = nn.relu(actor_mean)
+        if placement == 'heads':
+            actor_mean = SruResidualBlock(expansion=2, name='actor_residual')(actor_mean)
         actor_mean = nn.Dense(
             self.action_dim, kernel_init=orthogonal(0.01), bias_init=constant(0.0)
         )(actor_mean)
@@ -195,6 +249,21 @@ class ActorCriticRNN(nn.Module):
                             name='world_readout')(jax.lax.stop_gradient(world_features))[...,0]
             base_logits = actor_mean
             actor_mean = actor_mean + bias
+        if self.config.get('SRU_ACTOR_SKIP'):
+            actor_mean = actor_mean + nn.Dense(
+                self.action_dim, use_bias=False, kernel_init=nn.initializers.zeros,
+                name='actor_skip')(embedding)
+        effect_logits = None
+        effect_mode = self.config.get('ACTION_EFFECT_MODE', 'control')
+        if effect_mode != 'control':
+            from models.scratch_action_effects import ActionEffectHead
+            policy_delta, effect_logits = ActionEffectHead(
+                mode=effect_mode, num_actions=self.action_dim,
+                literal_init=self.config.get('EFFECT_RULE_INIT', 'random'), name='action_effects'
+            )(memory_sequence, return_effects=return_effects)
+            if not (self.config.get('MASK_ACTION_EFFECTS', False) or self.config.get('EFFECT_AUX_ONLY', False)):
+                actor_mean = actor_mean + policy_delta
+        actor_mean = apply_mechanics_guidance(actor_mean, x[0], self.config.get('MECHANICS_GUIDANCE', 'none'))
         pi = distrax.Categorical(logits=actor_mean)
 
         critic = nn.Dense(
@@ -209,6 +278,8 @@ class ActorCriticRNN(nn.Module):
             bias_init=constant(0.0),
         )(critic)
         critic = nn.relu(critic)
+        if placement == 'heads':
+            critic = SruResidualBlock(expansion=2, name='critic_residual')(critic)
         critic = nn.Dense(1, kernel_init=orthogonal(1.0), bias_init=constant(0.0))(
             critic
         )
@@ -218,6 +289,8 @@ class ActorCriticRNN(nn.Module):
             return (*outputs, world_features, base_logits)
         if return_q:
             return (*outputs, q, raw_logits)
+        if return_effects:
+            return (*outputs, effect_logits)
         return (*outputs, memory_sequence) if return_memory else outputs
 
 
@@ -233,14 +306,22 @@ class Transition(NamedTuple):
 
 def recurrent_ppo_loss(params, network, init_hstate, traj_batch, gae, targets, config, decoder=None):
     """PPO loss over a GLOBAL recurrent minibatch, including normalization."""
+    use_effects = config.get('ACTION_EFFECT_MODE', 'control') != 'control'
+    readout = {}
+    if use_effects:
+        readout['return_effects'] = True
+    elif decoder is not None:
+        readout['return_memory'] = True
     outputs = network.apply(params, init_hstate, (traj_batch.obs, traj_batch.done),
-                            **({'return_memory': True} if decoder is not None else {}),
-                            **({'stored_world':traj_batch.info['world_features']} if config.get('LOOPED_WORLD_MODEL') else {}),
-                            **({'stored_q':traj_batch.info['action_q']} if config.get('Q_REPLAY_MODE') else {}))
+                            **readout,
+                            **({"stored_world":traj_batch.info["world_features"]} if config.get("LOOPED_WORLD_MODEL") else {}),
+                            **({"stored_q":traj_batch.info["action_q"]} if config.get("Q_REPLAY_MODE") else {}))
     _, pi, value = outputs[:3]
     if config.get("SEARCH_LEAF_WEIGHT") is not None:
         from models.one_step_search import with_search_bias
         pi = with_search_bias(pi, traj_batch.info["search_bias"])
+    if config.get("VERIFIED_PLANNER") or config.get("BRANCH_SEARCH"):
+        pi = distrax.Categorical(logits=pi.logits + traj_batch.info["planner_bonus"])
     log_prob = pi.log_prob(traj_batch.action)
     value_pred_clipped = traj_batch.value + (value-traj_batch.value).clip(
         -config['CLIP_EPS'], config['CLIP_EPS'])
@@ -259,6 +340,12 @@ def recurrent_ppo_loss(params, network, init_hstate, traj_batch, gae, targets, c
         from models.sru_gru import gate_penalty
         total_loss += config['SRU_IDENTITY_COEF'] * gate_penalty(params)
     metrics = (value_loss, loss_actor, entropy)
+    if use_effects:
+        from models.scratch_action_effects import effect_loss
+        loss = effect_loss(outputs[3], traj_batch.action, traj_batch.info['effect_targets'],
+                           ~traj_batch.info['returned_episode'])
+        total_loss += config.get('EFFECT_LOSS_COEF', 0.1) * loss
+        metrics += (loss,)
     if decoder is not None:
         from models.sru_map_reconstruction import STRIDE, reconstruction_loss
         loss, recall = reconstruction_loss(decoder, outputs[3][::STRIDE], traj_batch.info['map_queries'][::STRIDE])
@@ -268,6 +355,24 @@ def recurrent_ppo_loss(params, network, init_hstate, traj_batch, gae, targets, c
 
 
 def make_train(config):
+    effect_mode = config.get('ACTION_EFFECT_MODE', 'control')
+    use_effects = effect_mode != 'control'
+    if effect_mode not in ('control', 'neural', 'rules'):
+        raise ValueError(f'Unknown action effect mode {effect_mode!r}')
+    if config.get('EFFECT_AUX_ONLY', False) and effect_mode != 'neural':
+        raise ValueError('Auxiliary-only action effects require the neural effect head.')
+    rule_init = config.get('EFFECT_RULE_INIT', 'random')
+    if rule_init not in ('random', 'one_literal') or (rule_init != 'random' and effect_mode != 'rules'):
+        raise ValueError('The one_literal initialization is available only for the rules action-effect head.')
+    if use_effects:
+        from models.scratch_action_effects import effect_targets
+        if (config['ENV_NAME'] != 'Craftax-Classic-Symbolic-v1' or config.get('MEMORY_TYPE', 'gru') != 'gru'
+                or config.get('SYMBOLIC_ENCODER', 'mlp') != 'mlp' or not config.get('MOTION_INPUTS')
+                or config.get('SRU_GRU') or config.get('NEURAL_MAP_CHANNELS') or config.get('WORLD_VIEW')):
+            raise ValueError('Action effects require the motion-input Classic symbolic GRU.')
+        coefficient = config.get('EFFECT_LOSS_COEF', 0.1)
+        if not np.isfinite(coefficient) or coefficient < 0:
+            raise ValueError('effect_loss_coef must be a finite nonnegative number')
     if config.get('DATA_PARALLEL_DEVICES', 1) > 1 and not parallel_active(config):
         raise ValueError('Use ppo_data_parallel.compile_train/execute_train for multi-device PPO')
     config.setdefault('START_TIMESTEPS',0)
@@ -307,10 +412,6 @@ def make_train(config):
     env = with_map_memory(env, config)
     from symbolic_motion_inputs import with_motion_inputs
     env = with_motion_inputs(env, config)
-    use_search = config.get("SEARCH_LEAF_WEIGHT") is not None
-    if use_search:
-        from models.one_step_search import leaf_weight, search_bias, with_search_bias
-        search_env = env
     use_map = config.get('SRU_MAP_COEF', 0.) > 0
     if use_map:
         from models.sru_map_reconstruction import TargetWrapper, MapTrainState, init_decoder, sample_queries, STRIDE, QUERY_COUNT
@@ -372,6 +473,9 @@ def make_train(config):
             return network_idbd(lr, idbd_rate, config["MAX_GRAD_NORM"])
         if use_sru:
             from models.sru_gru import make_optimizer
+            if config.get('SRU_RESIDUAL_ACTOR_CRITIC') and config['ANNEAL_LR']:
+                gate_lr = lambda count: linear_schedule(count) * (config['SRU_GATE_LR'] / config['LR'])
+                return make_optimizer(config, lr, gate_lr=gate_lr)
             return make_optimizer(config, lr)
         return optax.chain(optax.clip_by_global_norm(config['MAX_GRAD_NORM']),
                            optax.adam(lr, eps=1e-5))
@@ -428,7 +532,27 @@ def make_train(config):
             from models.sru_gru import has_spatial_gate, transplant_gru
             payload = checkpointer.restore(checkpoint_path)
             source = payload['params']
-            if not has_spatial_gate(source):
+            additions = set(restore_params['params']) - set(source['params'])
+            residual_groups = {'heads': {'actor_residual', 'critic_residual'},
+                               'encoder': {'encoder_residual'}}.get(config.get('SRU_RESIDUAL_PLACEMENT'))
+            if (additions == {'world_reader'} and config.get('WORLD_VIEW') == 'oracle_regions_16'
+                    or additions == {'actor_skip'} and config.get('SRU_ACTOR_SKIP')
+                    or additions == residual_groups):
+                from symbolic_world_view import transplant
+                from flax import serialization
+                expanded = transplant(restore_params, source, new_module=additions)
+                # Preserve all existing Adam moments; new parameter leaves start at zero.
+                destination = serialization.to_state_dict(template)
+                def overlay(new, old):
+                    if isinstance(new, dict) and isinstance(old, dict):
+                        return {key: overlay(value, old[key]) if key in old else value
+                                for key, value in new.items()}
+                    return old
+                original = TrainState.create(apply_fn=restore_net.apply, params=source, tx=optimizer())
+                original = checkpointer.restore(checkpoint_path, item=original)
+                destination = overlay(destination, serialization.to_state_dict(original))
+                restored_train_state = serialization.from_state_dict(template, destination).replace(params=expanded)
+            elif not has_spatial_gate(source):
                 restored_train_state = template.replace(params=transplant_gru(restore_params, source))
                 print(f'Transferred pretrained GRU weights at {config["START_TIMESTEPS"]:,}; '
                       'initialized the SRU gate to identity and restarted Adam.', flush=True)
@@ -443,7 +567,7 @@ def make_train(config):
         if restored_train_state is None:raise ValueError('Checkpoint did not contain a recurrent train state')
         print(f'Loaded recurrent weights at {config["START_TIMESTEPS"]:,}; environment and hidden state reset.',flush=True)
 
-    def train(rng):
+    def train(rng, online_input=None):
         # INIT NETWORK
         if config.get('MEMORY_TYPE','gru') == 'transformer':
             from models.actor_critic_transformer import ActorCriticTransformer
@@ -523,6 +647,23 @@ def make_train(config):
                                        keys, config, weight)
                     proposal = pi.sample(seed=_rng)
                     pi = with_search_bias(pi, bias[None])
+                if use_planner:
+                    keys = jax.random.split(jax.random.fold_in(_rng, 3319), config['NUM_ENVS'])
+                    if branch_search:
+                        root = env_state.env_state
+                        if online_branch:
+                            branches = decode(branch_net.apply(unused, root.history), root.history)
+                        else:
+                            branches = predict_branches(root, keys)
+                        real_steps = update_step * (config['NUM_ENVS'] * config['NUM_STEPS']) + config['START_TIMESTEPS']
+                        weight = jnp.clip((real_steps - 2_000_000) / 8_000_000, 0., 1.)
+                        bonus = search_bonus(network, train_state.params, hstate, branches, config['GAMMA'], weight)
+                        if config.get('BRANCH_EXAMPLES'):
+                            record_examples(config['BRANCH_EXAMPLES'], update_step, rollout_index, root.history, branches)
+                    else:
+                        bonus = planner_bonus(env_state.env_state, pi.logits[0], keys)
+                    bonus = shard_batch(bonus, 0, config)
+                    pi = distrax.Categorical(logits=pi.logits + bonus)
                 action = pi.sample(seed=_rng)
                 log_prob = pi.log_prob(action)
                 value, action, log_prob = (
@@ -547,6 +688,12 @@ def make_train(config):
                 if use_world:
                     info = dict(info, world_features=world_features[0],
                                 world_changed=pi.mode()[0] != base_logits[0].argmax(-1))
+                if use_planner:
+                    info = dict(info, planner_bonus=bonus)
+                if use_effects:
+                    # Only same-episode transitions contribute to the auxiliary loss.
+                    # The done flag here belongs to the action just taken, unlike last_done.
+                    info = dict(info, effect_targets=effect_targets(last_obs, obsv, action, done))
                 transition = Transition(
                     last_done, action, value, reward, log_prob, last_obs, info
                 )
@@ -563,8 +710,15 @@ def make_train(config):
 
             initial_hstate = runner_state[-3]
             runner_state, traj_batch = jax.lax.scan(
-                _env_step, runner_state, jnp.arange(config["NUM_STEPS"]) if use_map else None, config["NUM_STEPS"]
+                _env_step, runner_state, jnp.arange(config["NUM_STEPS"]) if use_map or config.get("BRANCH_EXAMPLES") else None, config["NUM_STEPS"]
             )
+
+            if online_branch:
+                info = dict(traj_batch.info)
+                factual = info.pop('world_transition')
+                factual.update(action=traj_batch.action, reward=traj_batch.reward,
+                               done=info['returned_episode'])
+                traj_batch = traj_batch._replace(info=info)
 
             # CALCULATE ADVANTAGE
             (
@@ -581,6 +735,13 @@ def make_train(config):
             last_val = last_val.squeeze(0)
 
             curiosity_metrics={}
+            if use_planner:
+                _, original_pi, _ = network.apply(train_state.params, initial_hstate, (traj_batch.obs, traj_batch.done))
+                bonuses = traj_batch.info['planner_bonus']
+                replay_pi = distrax.Categorical(logits=original_pi.logits + bonuses)
+                log_ratio = replay_pi.log_prob(traj_batch.action) - traj_batch.log_prob
+                curiosity_metrics['training/planner_ratio_error'] = jnp.abs(jnp.expm1(log_ratio)).max()
+                curiosity_metrics['training/planner_active_fraction'] = bonuses.any(axis=-1).mean()
             if use_ctec:
                 curiosity,bonus,curiosity_metrics=update_curiosity(train_state.curiosity,
                     traj_batch.obs,traj_batch.action,traj_batch.done,traj_batch.reward,
@@ -716,8 +877,10 @@ def make_train(config):
             metric = jax.tree.map(
                 lambda x: (x * traj_batch.info["returned_episode"]).sum()
                 / traj_batch.info["returned_episode"].sum(),
-                {k:v for k,v in traj_batch.info.items() if k not in ('map_queries', 'search_bias', 'search_changed','action_q','q_changed','world_features','world_changed')},
+                {k:v for k,v in traj_batch.info.items() if k not in ("map_queries","search_bias","search_changed","action_q","q_changed","world_features","world_changed","effect_targets","planner_bonus")},
             )
+            if use_effects:
+                metric['training/action_effect_loss'] = loss_info[1][3].mean()
             if use_q:
                 train_state, q_ring, q_metrics = replay_q.update(train_state,q_ring,network,config,
                     traj_batch,last_obs,last_done,initial_hstate,jax.random.fold_in(rng,1711))
@@ -757,6 +920,9 @@ def make_train(config):
                     last_done,jax.random.fold_in(rng,19407))
                 metric.update(world_metrics)
                 metric['training/wm_changed_fraction'] = traj_batch.info['world_changed'].mean()
+            if config.get('SRU_PRACTICE_BANK'):
+                for key in ('practice/all_starts','practice/bank_starts','practice/near_starts'):
+                    metric[key] = traj_batch.info[key].sum()
             metric.update(curiosity_metrics)
             if use_sru:
                 from models.sru_gru import gate_penalty, warmup_minibatches
@@ -765,6 +931,10 @@ def make_train(config):
             if use_sru_schedule:
                 metric['training/sru_gate_learning_rate'] = config['SRU_GATE_LR'] * lr_scale
                 metric['training/sru_pretrained_learning_rate'] = config['LR'] * lr_scale
+            elif config.get('SRU_RESIDUAL_ACTOR_CRITIC') and config['ANNEAL_LR']:
+                count = train_state.step - config['NUM_MINIBATCHES'] * config['UPDATE_EPOCHS']
+                metric['training/learning_rate'] = linear_schedule(count)
+                metric['training/sru_gate_learning_rate'] = linear_schedule(count) * (config['SRU_GATE_LR'] / config['LR'])
             rng = update_state[-1]
             if config["DEBUG"] and config["USE_WANDB"]:
 
@@ -815,6 +985,8 @@ def make_train(config):
             )
             if use_q:
                 runner_state = (runner_state,q_ring,update_step+1)
+            if online_branch:
+                return runner_state, metric, factual
             return runner_state, metric
 
         rng, _rng = jax.random.split(rng)
@@ -829,6 +1001,10 @@ def make_train(config):
         )
         if use_q:
             runner_state = (runner_state,replay_q.empty_buffer(config,obsv),0)
+        if online_branch:
+            if online_input is None:
+                return runner_state
+            return _update_step(*online_input)
         from training_time_limit import run_update_loop
         runner_state, metric = run_update_loop(
             _update_step,runner_state,config['NUM_UPDATES'],config.get('TRAINING_DEADLINE',0.))
@@ -850,11 +1026,15 @@ def run_ppo(config):
     from ppo import _resolve_policy_checkpoint
     config['RESUME_FROM'],config['RESUME_STEP']=_resolve_policy_checkpoint(config.get('RESUME_FROM'))
     config['START_TIMESTEPS']=config['RESUME_STEP'] or 0
+    if config.get('SRU_ACTOR_SKIP') and not config.get('SRU_GRU'):
+        raise ValueError('sru_actor_skip requires the SRU policy')
+    if config.get('SRU_RESIDUAL_PLACEMENT') and not config.get('SRU_GRU'):
+        raise ValueError('sru_residual_placement requires the SRU policy')
     if config.get('SRU_GRU'):
         if (config['ENV_NAME'] != 'Craftax-Classic-Symbolic-v1' or config['MEMORY_TYPE'] != 'gru'
                 or config['SYMBOLIC_ENCODER'] != 'mlp' or not config['GRU_CONCAT_OBSERVATION']
-                or not config['MOTION_INPUTS'] or not config['RESUME_FROM']
-                or config.get('WORLD_VIEW') or config.get('RESET_GRU_EVERY_STEP')):
+                or not config['MOTION_INPUTS'] or not (config['RESUME_FROM'] or config.get('SRU_RESIDUAL_ACTOR_CRITIC'))
+                or config.get('WORLD_VIEW') not in (None, 'oracle_regions_16') or config.get('RESET_GRU_EVERY_STEP')):
             raise ValueError('SRU continuation requires the regular motion-input GRU-concat policy')
         if (not np.isfinite(config['SRU_GATE_LR']) or config['SRU_GATE_LR'] <= 0
                 or not np.isfinite(config['SRU_IDENTITY_COEF']) or config['SRU_IDENTITY_COEF'] < 0
@@ -1017,7 +1197,7 @@ if __name__ == "__main__":
                         help='Matched no-history control: reset GRU before every observation in rollout and PPO replay.')
     parser.add_argument('--gru_concat_observation',action=argparse.BooleanOptionalAction,default=False,
                         help='Give actor/critic the current observation embedding concatenated with the GRU output.')
-    parser.add_argument('--world_view',choices=('terrain','entities','local'))
+    parser.add_argument('--world_view',choices=('terrain','entities','local','oracle_regions_16'))
     parser.add_argument('--local_policy_init')
     parser.add_argument('--motion_inputs',action=argparse.BooleanOptionalAction,default=False,
                         help='Append previous action (17-way one-hot) and actual dx,dy; clear on episode resets.')
@@ -1030,10 +1210,28 @@ if __name__ == "__main__":
     parser.add_argument('--search_leaf_weight', type=float)
     parser.add_argument('--search_warmup_steps', type=int, default=2_000_000)
     parser.add_argument('--search_ramp_steps', type=int, default=8_000_000)
+    parser.add_argument('--action_effect_mode', choices=('control', 'neural', 'rules'), default='control')
+    parser.add_argument('--verified_planner', action='store_true')
+    parser.add_argument('--branch_search', choices=('oracle','transformer'))
+    parser.add_argument('--branch_model')
+    parser.add_argument('--branch_examples')
+    parser.add_argument('--mechanics_guidance', choices=('none', 'correct', 'shuffled'), default='none',
+                        help='Add an observed-only symbolic action recommendation to the actor logits.')
+    parser.add_argument('--effect_aux_only', action='store_true',
+                        help='Train the neural action-effect predictor without adding its output to actor logits.')
+    parser.add_argument('--effect_rule_init', choices=('random', 'one_literal'), default='random',
+                        help='Initial literal selections for the learned rule clauses.')
+    parser.add_argument('--effect_loss_coef', type=float, default=0.1)
     parser.add_argument('--sru_gru', action='store_true', help='Add an identity-initialized spatial gate to the pretrained GRU.')
+    parser.add_argument('--sru_practice_bank')
+    parser.add_argument('--sru_practice_probability', type=float, default=.1)
+    parser.add_argument('--sru_practice_weight', type=float, default=1.)
     parser.add_argument('--sru_failure_replay', action='store_true', help='Weight and retry failed training worlds until an all-22 episode.')
     parser.add_argument('--sru_warmup_steps', type=int, default=0, help='Additional environment steps training only the SRU gate.')
     parser.add_argument('--sru_gate_lr', type=float, default=3e-5)
+    parser.add_argument('--sru_actor_skip', action='store_true')
+    parser.add_argument('--sru_residual_actor_critic', action='store_true')
+    parser.add_argument('--sru_residual_placement', choices=('encoder', 'heads'))
     parser.add_argument('--sru_identity_coef', type=float, default=0.)
     parser.add_argument('--sru_map_coef', type=float, default=0.)
     parser.add_argument('--sru_lr_anneal_from', type=int, help='Absolute environment step where SRU rate decay starts.')

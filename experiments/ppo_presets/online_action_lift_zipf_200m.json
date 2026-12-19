@@ -1,0 +1,23 @@
+{
+  "ppo_reference": "rare_branch_search_200m_transformer.json",
+  "world_seed": 13101,
+  "replay_rollouts": 8,
+  "min_effect_episodes": 2,
+  "world_updates_per_rollout": 4,
+  "world_batch": 128,
+  "world_lr": 0.0003,
+  "arms": {
+    "zipf": [4, 5, 6, 7]
+  },
+  "zipf_kwargs": {
+    "min_action_lift": 5.0,
+    "min_action_z": 3.0,
+    "min_spatial_lift": 4.0,
+    "min_spatial_z": 3.0,
+    "jaccard_threshold": 0.85,
+    "reservoir_cap": 32,
+    "stat_decay": 0.998,
+    "zipf_smooth": 3.0,
+    "lp_floor": 0.15
+  }
+}

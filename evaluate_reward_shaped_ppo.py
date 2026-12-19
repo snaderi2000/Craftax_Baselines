@@ -12,6 +12,25 @@ from craftax.craftax_env import make_craftax_env_from_name
 from craftax.craftax_classic.constants import Achievement,BlockType
 
 
+def load_frozen_params(checkpoint):
+    """Load a trainer or CPU-callback snapshot independently of its source devices."""
+    checkpoint = Path(checkpoint).resolve()
+    payload = checkpoint / 'default' if (checkpoint / 'default').is_dir() else checkpoint
+    with ocp.PyTreeCheckpointer() as checkpointer:
+        try:
+            metadata = checkpointer.metadata(str(payload))
+        except (FileNotFoundError, NotImplementedError):
+            # Older Orbax layouts can lack a separate tree metadata file.
+            return checkpointer.restore(str(payload))['params']
+        tree = getattr(metadata, 'tree', metadata)
+        if tree is None:
+            return checkpointer.restore(str(payload))['params']
+        restore_args = jax.tree_util.tree_map(
+            lambda leaf: ocp.RestoreArgs(restore_type=np.ndarray)
+            if isinstance(leaf, ocp.metadata.ArrayMetadata) else ocp.RestoreArgs(), tree)
+        return checkpointer.restore(str(payload), restore_args=restore_args)['params']
+
+
 def select_policy_actions(logits,keys,temperature=1.):
     """Temperature changes action sampling only; zero selects greedy actions."""
     if not math.isfinite(temperature) or temperature<0:
@@ -20,7 +39,7 @@ def select_policy_actions(logits,keys,temperature=1.):
     return jax.vmap(lambda p,k:jax.random.categorical(k,p/temperature))(logits,keys)
 
 
-def build_evaluator(env,net,params,cfg,*,seed,batch,world_seeds=None,temperature=1.,max_steps=10000,trace=False,world_frame_stride=None,archive_fields=None,resource_timing=False,coverage_metrics=False,search_env=None):
+def build_evaluator(env,net,params,cfg,*,seed,batch,world_seeds=None,temperature=1.,max_steps=10000,trace=False,world_frame_stride=None,archive_fields=None,resource_timing=False,coverage_metrics=False,search_env=None,iron_pickaxe_timing=False,judge_logits=None,plant_timing=False):
     """Build the shared batched rollout, optionally recording one episode.
 
     Trace mode preserves the evaluation batch and PRNG streams. Its dynamic
@@ -31,6 +50,8 @@ def build_evaluator(env,net,params,cfg,*,seed,batch,world_seeds=None,temperature
         raise ValueError('Choose one recording mode')
     if resource_timing and (trace or archive_fields is not None):
         raise ValueError('Resource timing is available for untraced evaluations')
+    if iron_pickaxe_timing and not resource_timing:
+        raise ValueError('Iron pickaxe timing requires resource timing')
     resources = jnp.array([Achievement.COLLECT_DRINK.value, Achievement.COLLECT_DIAMOND.value])
     track_map = resource_timing and cfg.get('MAP_SPATIAL_REGIONS', False)
     recurrent=bool(cfg.get('RECURRENT','MEMORY_TYPE' in cfg))
@@ -76,7 +97,8 @@ def build_evaluator(env,net,params,cfg,*,seed,batch,world_seeds=None,temperature
                 dones=jnp.zeros((max_steps,batch),bool),values=jnp.zeros((max_steps,batch)))
             initial+=((frames,transitions),)
         if resource_timing:
-            initial += (jnp.full((batch, 6 if cfg.get('MAP_LANDMARKS') else 2), -1, dtype=jnp.int32),)
+            n_events = 6 if cfg.get('MAP_LANDMARKS') else (3 if cfg.get('SRU_GRU') else 2)
+            initial += (jnp.full((batch, n_events + int(plant_timing) + int(iron_pickaxe_timing)), -1, dtype=jnp.int32),)
         if track_map:
             initial += (jnp.zeros_like(state.terrain, dtype=bool),
                         jnp.full((batch, 3), -1, dtype=jnp.int32))
@@ -95,6 +117,8 @@ def build_evaluator(env,net,params,cfg,*,seed,batch,world_seeds=None,temperature
                 plan_keys = jax.vmap(lambda k: jax.random.fold_in(k, 30719))(split[:,1])
                 logits = logits + rollout_search_bias(
                     search_env, net, params, hidden, state, plan_keys, cfg, weight, search_depth)
+            if judge_logits is not None:
+                logits=judge_logits(state,obs,hidden,logits,split[:,1])
             action=select_policy_actions(logits,split[:,1],temperature)
             no,ns,r,d,info=jax.vmap(env.step,in_axes=(0,0,0,None))(split[:,2],state,action,env.default_params)
             active=~finished
@@ -148,6 +172,15 @@ def build_evaluator(env,net,params,cfg,*,seed,batch,world_seeds=None,temperature
                     extra = jnp.stack((pending & pick & distant, pending & pick & adjacent,
                                        newly[:,Achievement.PLACE_PLANT.value],newly[:,Achievement.EAT_PLANT.value]),axis=1)
                     events = jnp.concatenate((events,extra),axis=1)
+                elif cfg.get('SRU_GRU'):
+                    # Match the local terrain field available to both policy arms.
+                    visible = obs[:, :1323].reshape(batch, 7, 9, 21)[..., BlockType.DIAMOND.value]
+                    events = jnp.concatenate((events, visible.any((1, 2))[:, None]), axis=1)
+                if plant_timing:
+                    events = jnp.concatenate((events, newly[:, Achievement.PLACE_PLANT.value, None]), axis=1)
+                if iron_pickaxe_timing:
+                    picked = newly[:, Achievement.MAKE_IRON_PICKAXE.value, None]
+                    events = jnp.concatenate((events, picked), axis=1)
                 reached = active[:, None] & (first < 0) & events
                 updated += (jnp.where(reached, t+1, first),)
             if track_map:
@@ -178,11 +211,17 @@ def build_evaluator(env,net,params,cfg,*,seed,batch,world_seeds=None,temperature
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--judge-forecasts',choices=('paired','shuffled','spatial','spatial_zero','spatial_mask_crop'))
+    p.add_argument('--verified-planner', choices=('on','off'), help='Override the training-time soft planner at evaluation.')
+    p.add_argument('--plan-interactions',nargs='?',const='broad',choices=('broad','late_goals','verified'),help='Choose a frozen judge action planner.')
     p.add_argument('--reset-neural-map',action='store_true',help='Ablate neural map history, preserving GRU and weights')
+    p.add_argument('--mask-action-effects',action='store_true',help='Disable the learned action-effect residual in the frozen actor.')
     p.add_argument('--map-coverage-metrics',action='store_true',help='Record distinct observed tiles at episode end and at step 1000 or earlier termination.')
+    p.add_argument('--iron-pickaxe-timing',action='store_true',help='Record the first iron pickaxe achievement step, automatically enabled for mechanics-guided studies.')
     p.add_argument('--run-path');p.add_argument('--checkpoint',type=Path,required=True)
     p.add_argument('--config-json',type=Path);p.add_argument('--out',type=Path,required=True)
     p.add_argument('--episodes',type=int,default=1024);p.add_argument('--batch',type=int,default=32)
+    p.add_argument('--episode-offset',type=int,default=0,help='First episode ID in a generated-world evaluation shard.')
     p.add_argument('--seed',type=int,default=18050)
     p.add_argument('--search-depth',type=int,default=1,
                    help='Simulator depth. After the first action each branch follows the greedy actor.')
@@ -190,6 +229,10 @@ def main():
     p.add_argument('--repeats',type=int,default=1,help='Independent action/dynamics trials per fixed world.')
     p.add_argument('--temperature',type=float,default=1.,help='Sampling temperature; 0 means greedy argmax, 1 preserves normal sampling.')
     args=p.parse_args()
+    if args.episode_offset<0 or (args.episode_offset and args.world_seeds_file):
+        p.error('--episode-offset requires generated worlds and a nonnegative first ID')
+    if args.plan_interactions and not args.judge_forecasts:
+        p.error('--plan-interactions requires a frozen two-step judge')
     if not math.isfinite(args.temperature) or args.temperature<0:raise ValueError('Temperature must be finite and nonnegative')
     world_seeds=None
     if args.world_seeds_file:
@@ -206,6 +249,10 @@ def main():
     cfg={k.upper():v for k,v in cfg.items()}
     if args.search_depth < 1 or (args.search_depth > 1 and cfg.get('SEARCH_LEAF_WEIGHT') is None):
         p.error('Search depth must be positive, with search enabled for depth greater than one')
+    if args.mask_action_effects:
+        if cfg.get('ACTION_EFFECT_MODE','control') not in ('neural','rules'):
+            raise ValueError('Masking action effects requires a neural or rules checkpoint')
+        cfg['MASK_ACTION_EFFECTS']=True
     if args.reset_neural_map:cfg['NEURAL_MAP_RESET_EVERY_STEP']=True
     recurrent=bool(cfg.get('RECURRENT','MEMORY_TYPE' in cfg))
     env=make_craftax_env_from_name('Craftax-Classic-Symbolic-v1',auto_reset=False)
@@ -236,22 +283,75 @@ def main():
         from models.actor_critic import ActorCritic
         net=ActorCritic(17,int(cfg.get('LAYER_SIZE',512)))
     checkpoint=args.checkpoint.resolve()
-    payload=checkpoint/'default' if (checkpoint/'default').is_dir() else checkpoint
-    params=ocp.PyTreeCheckpointer().restore(str(payload))['params']
+    judge_logits = None
+    if args.judge_forecasts:
+        from flax import serialization
+        from models.two_step_judge import TwoStepJudge, make_two_step_forecast, forecast_size
+        from models.craftax_transition_program import ClassicTransitionProgram
+        from types import SimpleNamespace
+        variables = serialization.msgpack_restore((checkpoint/"policy.msgpack").read_bytes())
+        params = variables["base"]
+        judge = TwoStepJudge(forecast_size(args.judge_forecasts))
+        key = jax.random.PRNGKey(0)
+        _, example = env.reset(key, env.default_params)
+        program = ClassicTransitionProgram.from_function(
+            lambda k,s,a:env.step(k,s,a,env.default_params), key,example,jnp.int32(0))
+        model = SimpleNamespace(default_params=env.default_params,step=lambda k,s,a,p:program.run(k,s,a))
+        forecast = make_two_step_forecast(model,net,args.judge_forecasts)
+        if args.plan_interactions:
+            from models.short_interaction_planner import make_interaction_planner
+            restrict = make_interaction_planner(program,args.plan_interactions)
+        def judge_logits(state,obs,hidden,logits,keys):
+            plan_keys = jax.vmap(lambda k:jax.random.fold_in(k,3319))(keys)
+            ids, features = forecast(params,state,obs,hidden,logits,plan_keys)
+            if args.judge_forecasts == "shuffled":
+                shift = jax.vmap(lambda k:jax.random.randint(jax.random.fold_in(k,9471),(),1,3))(keys)
+                order = (jnp.arange(3)[None,:] + shift[:,None]) % 3
+                features = jnp.take_along_axis(features,order[...,None],axis=1)
+            adjusted = judge.apply(variables["judge"],logits,hidden,ids,features)
+            return restrict(state,adjusted,keys) if args.plan_interactions else adjusted
+    else:
+        params=load_frozen_params(checkpoint)
+    use_verified_planner = cfg.get('VERIFIED_PLANNER', False) if args.verified_planner is None else args.verified_planner == 'on'
+    if use_verified_planner:
+        if judge_logits is not None:
+            raise ValueError('Select one frozen decision rule')
+        from models.short_interaction_planner import make_verified_bonus
+        bonus = make_verified_bonus(env)
+        def judge_logits(state,obs,hidden,logits,keys):
+            return logits + bonus(state,logits,keys)
+    if cfg.get('BRANCH_SEARCH'):
+        from models.all_action_search import PlanningHistory, make_branches, search_bonus
+        from wrappers import ClassicDeathPenaltyWrapper
+        if judge_logits is not None:
+            raise ValueError('Select one decision rule')
+        shaped_env = with_motion_inputs(ClassicDeathPenaltyWrapper(
+            make_craftax_env_from_name('Craftax-Classic-Symbolic-v1',auto_reset=False),
+            cfg['DEATH_PENALTY']),cfg)
+        predict_branches = make_branches(cfg['BRANCH_SEARCH'], shaped_env, cfg.get('BRANCH_MODEL'))
+        env = PlanningHistory(env)
+        eval_step = int(checkpoint.name)
+        weight = min(1.,max(0.,(eval_step-2_000_000)/8_000_000))
+        def judge_logits(state,obs,hidden,logits,keys):
+            planning = jax.vmap(lambda k:jax.random.fold_in(k,3319))(keys)
+            return logits + search_bonus(net,params,hidden,predict_branches(state,planning),cfg['GAMMA'],weight)
     batch=args.batch
     if args.episodes<=0 or batch<=0:raise ValueError('Episodes and batch must be positive')
     args.out.mkdir(parents=True,exist_ok=False)
     began=time.time()
 
-    evaluate=build_evaluator(env,net,params,cfg,seed=args.seed,batch=batch,world_seeds=world_seeds,
-        temperature=args.temperature,resource_timing=True,coverage_metrics=coverage_metrics,search_env=search_env)
+    iron_pickaxe_timing = args.iron_pickaxe_timing or 'MECHANICS_GUIDANCE' in cfg
+    plant_timing = args.verified_planner is not None or cfg.get('VERIFIED_PLANNER',False)
+    evaluate=build_evaluator(env,net,params,cfg,seed=args.seed,batch=batch,world_seeds=world_seeds,plant_timing=plant_timing,
+        temperature=args.temperature,judge_logits=judge_logits,resource_timing=True,coverage_metrics=coverage_metrics,iron_pickaxe_timing=iron_pickaxe_timing,search_env=search_env)
 
     rows=[];executed=0
     warm_seconds=0.
     warm_live_steps=warm_executed_steps=0
     for offset in range(0,args.episodes,batch):
         batch_began=time.perf_counter()
-        t,finished,returns,shaped,lengths,ach,lava,other_death,timeout,first,*map_times=jax.device_get(evaluate(jnp.arange(offset,offset+batch)))
+        first_id=args.episode_offset+offset
+        t,finished,returns,shaped,lengths,ach,lava,other_death,timeout,first,*map_times=jax.device_get(evaluate(jnp.arange(first_id,first_id+batch)))
         if offset:
             warm_seconds+=time.perf_counter()-batch_began
             warm_live_steps+=int(lengths[:min(batch,args.episodes-offset)].sum())
@@ -259,11 +359,15 @@ def main():
         if coverage_metrics:
             coverage = map_times.pop()
         executed+=int(t)*batch
-        for i in range(min(batch,args.episodes-offset)):rows.append(dict(episode=offset+i,original_return=float(returns[i]),
+        for i in range(min(batch,args.episodes-offset)):rows.append(dict(episode=first_id+i,original_return=float(returns[i]),
             shaped_return=float(shaped[i]),length=int(lengths[i]),terminated=bool(finished[i]),
             lava=bool(lava[i]),nonlava_death=bool(other_death[i]),timeout=bool(timeout[i]),all_22=bool(ach[i].all()),
+            **(dict(diamond_seen=bool(first[i,2] >= 0)) if cfg.get('SRU_GRU') and not cfg.get('MAP_LANDMARKS') else {}),
             first_drink_step=int(first[i,0]) if first[i,0]>=0 else None,
             first_diamond_step=int(first[i,1]) if first[i,1]>=0 else None,
+            **({'first_plant_step':int(first[i,-1-int(iron_pickaxe_timing)]) if first[i,-1-int(iron_pickaxe_timing)]>=0 else None}
+               if plant_timing else {}),
+            **({'first_iron_pickaxe_step': int(first[i,-1]) if first[i,-1]>=0 else None} if iron_pickaxe_timing else {}),
             **(dict(seen_tiles=int(coverage[i,0]),seen_tiles_by_1000_or_end=int(coverage[i,1])) if coverage_metrics else {}),
             **({name:(int(tick) if tick >= 0 else None) for name,tick in zip(
                 ('diamond_seen_by_step','first_action_offscreen_known_diamond_with_pick',
@@ -283,7 +387,10 @@ def main():
         half=z*np.sqrt(p*(1-p)/n+z*z/(4*n*n))/(1+z*z/n)
         return [100*max(0.,center-half),100*min(1.,center+half)]
     all_rate=float(np.mean([r['all_22'] for r in rows]))
-    report=dict(checkpoint=str(checkpoint),training_steps=int(checkpoint.name),
+    report=dict(**({"verified_planner":bool(use_verified_planner),"verified_planner_logit_bonus":4 if use_verified_planner else 0} if plant_timing else {}),
+        **({"judge_forecasts":args.judge_forecasts} if args.judge_forecasts else {}),
+        **({"interaction_planner":args.plan_interactions} if args.plan_interactions else {}),
+        checkpoint=str(checkpoint),training_steps=int(checkpoint.name),episode_offset=args.episode_offset,
         architecture='neural_map_gru' if cfg.get('NEURAL_MAP_CHANNELS',0) else ('map_mlp_gru' if recurrent else 'map_mlp') if cfg.get('SYMBOLIC_ENCODER')=='map_mlp' else ('spatial_map_' if cfg.get('SYMBOLIC_ENCODER')=='spatial_map' else 'spatial_' if cfg.get('SYMBOLIC_ENCODER')=='spatial' else '')+('gru' if recurrent else 'feedforward'),
         explicit_odometry=cfg.get('MOTION_INPUTS',False) or cfg.get('SYMBOLIC_ENCODER') in ('spatial_map','map_mlp'),
         map_view_size=cfg.get('MAP_VIEW_SIZE',33) if cfg.get('SYMBOLIC_ENCODER') in ('spatial_map','map_mlp') and not cfg.get('MAP_SINGLE_READOUT') else None,
@@ -300,7 +407,9 @@ def main():
         map_full_terrain=cfg.get('MAP_FULL_TERRAIN',False),
         neural_map_channels=cfg.get('NEURAL_MAP_CHANNELS',0),
         neural_map_reset_every_step=cfg.get('NEURAL_MAP_RESET_EVERY_STEP',False),
-        training_seed=cfg.get('SEED'),episodes=len(rows),evaluation_seed=args.seed,
+        training_seed=cfg.get('SEED'),episodes=len(rows),evaluation_seed=args.seed,evaluation_batch=batch,
+        action_effect_mode=cfg.get('ACTION_EFFECT_MODE','control'),mask_action_effects=cfg.get('MASK_ACTION_EFFECTS',False),
+        effect_rule_init=cfg.get('EFFECT_RULE_INIT','random'),effect_aux_only=cfg.get('EFFECT_AUX_ONLY',False),
         world_seeds_file=str(args.world_seeds_file.resolve()) if args.world_seeds_file else None,
         trials_per_world=args.repeats,
         maps='original Classic generator',reset='standard resets on explicit world seeds' if world_seeds is not None else 'independent standard resets',
@@ -337,11 +446,15 @@ def main():
         timeout_pct=100*float(np.mean([r['timeout'] for r in rows])),
         evaluation_executed_transitions=executed,seconds=time.time()-began,
         caveat='One training seed; episode confidence intervals do not measure training-seed variability. Observed 100% is not a guarantee on unseen episodes.')
+    if 'MECHANICS_GUIDANCE' in cfg:
+        report['mechanics_guidance'] = cfg['MECHANICS_GUIDANCE']
     if coverage_metrics:
         report.update(mean_seen_tiles=float(np.mean([r['seen_tiles'] for r in rows])),
                       mean_seen_tiles_by_1000_or_end=float(np.mean([r['seen_tiles_by_1000_or_end'] for r in rows])),
                       training_map_coverage_bonus=cfg.get('MAP_COVERAGE_BONUS') or 0.,
                       evaluation_map_coverage_bonus=0.)
+    if rows and 'diamond_seen' in rows[0]:
+        report['diamond_sighting_pct'] = 100 * np.mean([r['diamond_seen'] for r in rows])
     if cfg.get('MAP_SPATIAL_REGIONS'):
         opportunities = [r for r in rows if r['first_action_offscreen_known_diamond_with_pick'] is not None]
         report['diamond_memory'] = dict(

@@ -1,0 +1,135 @@
+{
+  "step_sha256": "299ae8df42d55a62023234cabb97cba7f002d80a3f01eca4f7de274f5c478399",
+  "oracle_queries": 90,
+  "mining": [
+    {
+      "tile": 5,
+      "product": 0,
+      "tool": null
+    },
+    {
+      "tile": 4,
+      "product": 1,
+      "tool": 6
+    },
+    {
+      "tile": 8,
+      "product": 2,
+      "tool": 6
+    },
+    {
+      "tile": 9,
+      "product": 3,
+      "tool": 7
+    },
+    {
+      "tile": 10,
+      "product": 4,
+      "tool": 8
+    }
+  ],
+  "crafts": [
+    {
+      "action": 11,
+      "product": 6,
+      "costs": [
+        1,
+        0,
+        0,
+        0
+      ],
+      "stations": [
+        11
+      ]
+    },
+    {
+      "action": 12,
+      "product": 7,
+      "costs": [
+        1,
+        1,
+        0,
+        0
+      ],
+      "stations": [
+        11
+      ]
+    },
+    {
+      "action": 13,
+      "product": 8,
+      "costs": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "stations": [
+        11,
+        12
+      ]
+    },
+    {
+      "action": 14,
+      "product": 9,
+      "costs": [
+        1,
+        0,
+        0,
+        0
+      ],
+      "stations": [
+        11
+      ]
+    },
+    {
+      "action": 15,
+      "product": 10,
+      "costs": [
+        1,
+        1,
+        0,
+        0
+      ],
+      "stations": [
+        11
+      ]
+    },
+    {
+      "action": 16,
+      "product": 11,
+      "costs": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "stations": [
+        11,
+        12
+      ]
+    }
+  ],
+  "workstations": [
+    {
+      "action": 8,
+      "tile": 11,
+      "costs": [
+        2,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "action": 9,
+      "tile": 12,
+      "costs": [
+        0,
+        1,
+        0,
+        0
+      ]
+    }
+  ]
+}

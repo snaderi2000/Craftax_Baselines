@@ -40,7 +40,7 @@ def main():
             split=jax.vmap(lambda k:jax.random.split(k,3))(keys)
             h=model.apply(weights,h,obs,pa,pr,resets,method=model.represent)
             if args.mode=='search':
-                sk=jax.random.fold_in(jax.random.PRNGKey(args.seed+90000),ids[0]+t)
+                sk=split[0,1]
                 actions,_,_=oracle_search(model,weights,env,state,h,sk,cfg['simulations'],cfg['max_depth'],cfg['candidates'])
             else:
                 logits,_=model.apply(weights,h,method=model.prediction)

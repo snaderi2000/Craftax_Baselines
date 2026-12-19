@@ -92,8 +92,23 @@ class PPO:
     search_leaf_weight:float|None=None
     search_warmup_steps:int=2_000_000
     search_ramp_steps:int=8_000_000
+    mechanics_guidance:str='none'
+    verified_planner:bool=False
+    branch_search:str|None=None
+    branch_model:str|None=None
+    branch_examples:str|None=None
+    action_effect_mode:str='control'
+    effect_loss_coef:float=.1
+    effect_rule_init:str='random'
+    effect_aux_only:bool=False
     sru_gru:bool=False
+    sru_actor_skip:bool=False
+    sru_residual_actor_critic:bool=False
+    sru_residual_placement:str|None=None
     sru_failure_replay:bool=False
+    sru_practice_bank:str|None=None
+    sru_practice_probability:float=.1
+    sru_practice_weight:float=1.
     sru_warmup_steps:int=0
     sru_gate_lr:float=3e-5
     sru_identity_coef:float=0.
@@ -166,6 +181,25 @@ class PPO:
         if not isinstance(self.reset_gru_every_step,bool):raise ValueError('reset_gru_every_step must be boolean')
         if not isinstance(self.gru_concat_observation,bool):raise ValueError('gru_concat_observation must be boolean')
         if not isinstance(self.motion_inputs,bool):raise ValueError('motion_inputs must be boolean')
+        if self.mechanics_guidance not in ('none', 'correct', 'shuffled'):
+            raise ValueError('mechanics_guidance must be none, correct, or shuffled')
+        if self.action_effect_mode not in ('control','neural','rules'):
+            raise ValueError('action_effect_mode must be control, neural, or rules')
+        if self.effect_rule_init not in ('random','one_literal') or (
+                self.effect_rule_init!='random' and self.action_effect_mode!='rules'):
+            raise ValueError('one_literal initialization requires the rules head')
+        if type(self.effect_aux_only) is not bool or (self.effect_aux_only and self.action_effect_mode!='neural'):
+            raise ValueError('effect_aux_only requires the neural effect predictor')
+        if not math.isfinite(self.effect_loss_coef) or self.effect_loss_coef<0:
+            raise ValueError('effect_loss_coef must be finite and nonnegative')
+        if type(self.sru_actor_skip) is not bool or (self.sru_actor_skip and not self.sru_gru):
+            raise ValueError('sru_actor_skip requires the SRU policy')
+        if type(self.sru_residual_actor_critic) is not bool or (self.sru_residual_actor_critic and
+                (not self.sru_gru or self.sru_actor_skip or self.sru_residual_placement or self.world_view)):
+            raise ValueError('Residual actor-critic requires a local SRU with its own decision heads')
+        if self.sru_residual_placement is not None and (
+                self.sru_residual_placement not in ('encoder', 'heads') or not self.sru_gru):
+            raise ValueError('SRU residual placement must be encoder or heads on an SRU policy')
         if (type(self.sru_gru) is not bool or type(self.sru_warmup_steps) is not int or self.sru_warmup_steps<0
                 or not math.isfinite(self.sru_gate_lr) or self.sru_gate_lr<=0
                 or not math.isfinite(self.sru_identity_coef) or self.sru_identity_coef<0):
@@ -211,6 +245,11 @@ class PPO:
             raise ValueError('Configure an action branch bank with a positive loss coefficient')
         if self.action_branch_bank and not Path(self.action_branch_bank).is_file():
             raise ValueError('Action branch bank missing')
+        if self.sru_practice_bank and (not self.sru_gru or not Path(self.sru_practice_bank).is_file()
+                or self.world_view or self.optimistic_resets or self.sru_failure_replay or self.sru_map_coef
+                or not 0 < self.sru_practice_probability <= 1 or not math.isfinite(self.sru_practice_weight)
+                or self.sru_practice_weight < 1):
+            raise ValueError('SRU bank practice requires a local standard-reset SRU and a valid bank and weights')
         if self.reset_seed_bank:
             data=json.loads(Path(self.reset_seed_bank).read_text())
             seeds=data['world_seeds'] if isinstance(data,dict) else data
@@ -295,6 +334,7 @@ class Experiment:
     evaluation:Evaluation=field(default_factory=Evaluation)
     wandb_project:str='Craftax_Baselines'
     wandb_entity:str='synaderi-uc-davis'
+    resume_wandb_run_id:str|None=None
 
     @classmethod
     def load(cls,path):
@@ -316,6 +356,15 @@ class Experiment:
     def batch_steps(self):return self.ppo.num_envs*self.ppo.num_steps
 
     def validate(self):
+        if self.resume_wandb_run_id is not None:
+            if not self.resume_from or len(self.architectures)!=1 or self.resume_reset_optimizer:
+                raise ValueError('Resuming W&B history requires one explicit checkpoint with its optimizer')
+            checkpoint=Path(self.resume_from).resolve()
+            run=checkpoint.parent.parent.parent
+            if (not re.fullmatch(r'[A-Za-z0-9_-]+',self.resume_wandb_run_id)
+                    or checkpoint.parent.parts[-2:]!=('files','policies')
+                    or not (run/f'run-{self.resume_wandb_run_id}.wandb').is_file()):
+                raise ValueError('The source checkpoint must belong to the specified W&B run')
         if not re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}',self.name):raise ValueError('Use a simple study name without slashes or spaces')
         if self.rewards.map_coverage_bonus is not None and any(j.name != 'map_mlp' for j in self.architectures):
             raise ValueError('Map coverage reward requires the feedforward map_mlp trainer')
@@ -392,7 +441,7 @@ class Experiment:
         if self.ppo.map_v1_imitation_init and (not self.ppo.map_v1_attention_adapter or self.resume_from or self.resume_after
                 or not (Path(self.ppo.map_v1_imitation_init)/'_METADATA').is_file()):
             raise ValueError('Select a complete V1 imitation checkpoint for a fresh adapter PPO run')
-        if self.ppo.world_view and (self.ppo.world_view not in ('terrain','entities','local') or not self.ppo.motion_inputs):
+        if self.ppo.world_view and (self.ppo.world_view not in ('terrain','entities','local','oracle_regions_16') or not self.ppo.motion_inputs):
             raise ValueError('World view requires a local motion GRU and a supported field of view')
         if self.ppo.local_policy_init and (not self.ppo.world_view or self.resume_from or self.resume_after or not Path(self.ppo.local_policy_init).is_dir()):
             raise ValueError('Local-policy transfer needs a source checkpoint and a fresh world-view study')
@@ -405,8 +454,25 @@ class Experiment:
         if self.ppo.network_idbd_meta_rate is not None and (not 0 < self.ppo.network_idbd_meta_rate <= 1
                 or self.ppo.sru_gru or any(j.name != "gru" or len(j.training_devices) != 1 for j in self.architectures)):
             raise ValueError("Network IDBD requires a plain single-device GRU and a positive meta-rate up to one")
+        if self.ppo.branch_search or self.ppo.branch_model or self.ppo.branch_examples:
+            p = self.ppo
+            if (p.branch_search not in ('oracle','transformer') or not p.motion_inputs
+                    or not p.gru_concat_observation or p.optimistic_resets or p.verified_planner
+                    or p.world_view or p.sru_gru or any(j.name!='gru' for j in self.architectures)):
+                raise ValueError('One-step search requires the standard motion GRU-concat with normal resets')
+            if (p.branch_search=='transformer') != bool(p.branch_model) or (p.branch_examples and p.branch_search!='oracle'):
+                raise ValueError('Only transformer search loads a world model and only oracle search exports branches')
+        if self.ppo.verified_planner and (not self.ppo.motion_inputs or self.ppo.world_view or
+                self.ppo.sru_gru or self.ppo.sru_practice_bank or self.ppo.sru_failure_replay):
+            raise ValueError('Verified planning uses the standard motion-input GRU')
+        if self.ppo.mechanics_guidance != 'none' and any(j.name != 'gru' for j in self.architectures):
+            raise ValueError('Mechanics guidance uses the flat symbolic GRU actor')
+        if self.ppo.action_effect_mode!='control' and (not self.ppo.motion_inputs or self.ppo.world_view
+                or self.ppo.sru_gru or any(len(j.training_devices)!=1 for j in self.architectures)):
+            raise ValueError('Action effects require a single-device, local motion-input GRU')
         if self.ppo.sru_gru and not (self.ppo.motion_inputs and self.ppo.gru_concat_observation
-                and (self.resume_from or self.resume_after) and not self.ppo.world_view
+                and (self.resume_from or self.resume_after or self.ppo.sru_residual_actor_critic)
+                and self.ppo.world_view in (None, 'oracle_regions_16')
                 and not self.ppo.reset_gru_every_step):
             raise ValueError('SRU continuation requires the regular motion-input GRU-concat policy')
         if self.resume_after:
@@ -431,7 +497,7 @@ class Experiment:
             checkpoint=Path(self.resume_from)
             if not checkpoint.name.isdigit():raise ValueError('resume_from must name an explicit numeric checkpoint directory')
             start=int(checkpoint.name)
-            if start%self.batch_steps:raise ValueError('Resume checkpoint must align with the configured rollout batch')
+            if start%self.batch_steps and not self.ppo.sru_gru:raise ValueError('Resume checkpoint must align with the configured rollout batch')
             if self.budget.max_steps-start<self.batch_steps:raise ValueError('Resume target must include at least one new PPO update')
         actual_max=self.budget.max_steps//self.batch_steps*self.batch_steps
         self.evaluation.validate(actual_max)
@@ -439,6 +505,7 @@ class Experiment:
     def to_dict(self):return asdict(self)
     def fingerprint(self):
         data=self.to_dict()
+        if self.ppo.sru_practice_bank:data['sru_practice_bank_sha256']=hashlib.sha256(Path(self.ppo.sru_practice_bank).read_bytes()).hexdigest()
         if self.ppo.recovery_bank:data['recovery_bank_sha256']=hashlib.sha256(Path(self.ppo.recovery_bank).read_bytes()).hexdigest()
         if self.ppo.action_branch_bank:data['action_branch_sha256']=hashlib.sha256(Path(self.ppo.action_branch_bank).read_bytes()).hexdigest()
         if self.ppo.reset_seed_bank:data['reset_seed_bank_sha256']=hashlib.sha256(Path(self.ppo.reset_seed_bank).read_bytes()).hexdigest()
@@ -454,7 +521,16 @@ class Experiment:
         command=[python,'-u',str(Path(root)/('ppo_rnn_og.py' if recurrent else 'ppo.py')),
             '--env_name','Craftax-Classic-Symbolic-v1','--total_timesteps',str(self.budget.max_steps),'--seed',str(self.seed)]
         for key,value in asdict(p).items():
-            if key in ('map_global_readout','map_full_terrain','map_single_readout','map_board_only','map_board_attention','map_v1_attention_adapter','map_v1_train_all','map_internal_crop','map_patch_mlp','map_spatial_regions','map_fine_shortcut'):
+            if key=='verified_planner':
+                if value:command.append('--verified_planner')
+                continue
+            if key=='effect_aux_only':
+                if value:command.append('--effect_aux_only')
+                continue
+            if key in ('action_effect_mode','effect_loss_coef') and p.action_effect_mode=='control':continue
+            if key == 'mechanics_guidance' and value == 'none':continue
+            if key=='effect_rule_init' and value=='random':continue
+            if key in ('map_global_readout','map_full_terrain','map_single_readout','map_board_only','map_board_attention','map_v1_attention_adapter','map_internal_crop','map_patch_mlp','map_spatial_regions','map_fine_shortcut'):
                 if value:command.append('--'+key)
                 continue
             if key.startswith('recovery_') and not p.recovery_bank:continue
@@ -465,10 +541,11 @@ class Experiment:
                 command.append('--neural_map_reset_every_step' if value else '--no-neural_map_reset_every_step');continue
             if key=='map_survival_features' and value=='none':continue
             if key.startswith('ctec_') and not p.ctec_coef:continue
-            if key.startswith('search_') and p.search_leaf_weight is None:continue
-            if key in ('sru_gru','sru_failure_replay','looped_world_model'):
+            if key.startswith("search_") and p.search_leaf_weight is None:continue
+            if key in ("sru_gru","sru_failure_replay","looped_world_model","sru_actor_skip","sru_residual_actor_critic"):
                 if value:command.append('--'+key)
                 continue
+            if key.startswith('sru_practice_') and not p.sru_practice_bank:continue
             if key.startswith('sru_') and not p.sru_gru:continue
             if key in ('anneal_lr','optimistic_resets','reset_gru_every_step','gru_concat_observation','motion_inputs') or value is None:continue
             if key=='map_view_size' and encoder not in ('spatial_map','map_mlp'):continue

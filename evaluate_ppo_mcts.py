@@ -37,7 +37,7 @@ def main():
         frozen_ppo_policy_and_value=True,privileged_full_simulator_search=True,ordinary_rewards=True,
         stochastic_search='one sampled next state per expanded edge, not chance-node search',
         q_rescale=False,source_sha256={f:hashlib.sha256(Path(f).read_bytes()).hexdigest() for f in
-            ('models/ppo_oracle_search.py','models/actor_critic.py','evaluate_ppo_mcts.py')})
+            ('models/ppo_oracle_search.py','models/oracle_search.py','models/actor_critic.py','evaluate_ppo_mcts.py')})
     (out/'experiment_metadata.json').write_text(json.dumps(metadata,indent=2)+'\n')
     @jax.jit
     def evaluate(ids):
@@ -50,7 +50,7 @@ def main():
         def body(c):
             t,obs,state,keys,finished,returns,lengths,ach,lava,stats,action_counts=c
             split=jax.vmap(lambda k:jax.random.split(k,3))(keys)
-            sk=jax.random.fold_in(jax.random.PRNGKey(args.seed+90000),ids[0]+t)
+            sk=split[0,1]
             actions,_,diagnostics=search(network,params,env,state,obs,sk,
                 args.simulations,args.max_depth,args.candidates,args.gumbel_scale)
             no,ns,r,d,_=jax.vmap(env.step,in_axes=(0,0,0,None))(split[:,2],state,actions,env.default_params)

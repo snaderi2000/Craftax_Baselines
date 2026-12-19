@@ -1,0 +1,66 @@
+{
+  "name": "sru_distilled_120m_lr2e5_to100m",
+  "seed": 50,
+  "architectures": [
+    {
+      "name": "gru",
+      "train_gpu": 4,
+      "evaluation_gpu": 4,
+      "train_gpus": [
+        4,
+        7
+      ]
+    }
+  ],
+  "rewards": {
+    "death_penalty": 0,
+    "lava_penalty": 2,
+    "diamond_reward": 1,
+    "plant_reward": 1
+  },
+  "ppo": {
+    "num_envs": 2048,
+    "num_steps": 64,
+    "update_epochs": 4,
+    "num_minibatches": 8,
+    "gamma": 0.99,
+    "gae_lambda": 0.8,
+    "clip_eps": 0.2,
+    "vf_coef": 0.5,
+    "ent_coef": 0.01,
+    "lr": 2e-05,
+    "lr_horizon_timesteps": 15000000000,
+    "max_grad_norm": 1.0,
+    "layer_size": 1024,
+    "anneal_lr": true,
+    "optimistic_resets": false,
+    "gru_concat_observation": true,
+    "motion_inputs": true,
+    "sru_gru": true,
+    "sru_residual_actor_critic": true,
+    "sru_gate_lr": 2e-05,
+    "sru_warmup_steps": 0,
+    "sru_identity_coef": 0.0
+  },
+  "budget": {
+    "max_hours": 6,
+    "evaluation_reserve_minutes": 30,
+    "max_steps": 220069888
+  },
+  "evaluation": {
+    "common_checkpoints": {},
+    "common_episodes": 1024,
+    "final_episodes": 1024,
+    "batch": 64,
+    "seed": 24261125,
+    "temperatures": [
+      1.0
+    ],
+    "defer_until_training_complete": true
+  },
+  "wandb_project": "Craftax_Baselines",
+  "wandb_entity": "synaderi-uc-davis",
+  "checkpoint_milestones": [],
+  "resume_from": "wandb/run-20261125_004829-d8805ac4/files/policies/130154496",
+  "resume_wandb_run_id": "d8805ac4"
+}

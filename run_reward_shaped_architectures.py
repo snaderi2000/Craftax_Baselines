@@ -3,7 +3,7 @@ import argparse,csv,fcntl,hashlib,json,os,re,shutil,subprocess,sys,time
 from pathlib import Path
 
 ROOT=Path(__file__).resolve().parent
-PYTHON='/home/shawheen/miniconda3/envs/jax-v100-cuda12/bin/python'
+PYTHON=os.environ.get('CRAFTAX_PYTHON', sys.executable)
 STUDY=ROOT/'concept_mapping/runs/reward_shaped_architectures_10b_seed50'
 ARCHITECTURES=('mlp','gru','spatial','spatial_gru')
 BUDGET=10000000000
@@ -75,6 +75,13 @@ def inference_config(plan):
         GRU_CONCAT_OBSERVATION=plan.get('gru_concat_observation',False),
         WORLD_VIEW=plan.get('world_view'),LOCAL_POLICY_INIT=plan.get('local_policy_init'),
         MOTION_INPUTS=plan.get('motion_inputs',False),
+        ACTION_EFFECT_MODE=plan.get('action_effect_mode','control'),
+        MECHANICS_GUIDANCE=plan.get('mechanics_guidance','none'),
+        VERIFIED_PLANNER=plan.get('verified_planner', False),
+        **{k.upper():plan[k] for k in ('branch_search','branch_model','branch_examples') if plan.get(k)},
+        EFFECT_LOSS_COEF=plan.get('effect_loss_coef',.1),
+        EFFECT_RULE_INIT=plan.get('effect_rule_init','random'),
+        EFFECT_AUX_ONLY=plan.get('effect_aux_only',False),
         MAP_SURVIVAL_FEATURES=plan.get('map_survival_features','none'),
         NEURAL_MAP_CHANNELS=plan.get('neural_map_channels',0),
         NEURAL_MAP_RESET_EVERY_STEP=plan.get('neural_map_reset_every_step',False),
