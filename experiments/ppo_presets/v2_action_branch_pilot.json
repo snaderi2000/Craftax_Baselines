@@ -1,0 +1,24 @@
+{
+  "name": "v2_action_branch_train",
+  "seed": 481207,
+  "resume_from": "wandb/run-20261120_094749-5860320f/files/policies/12199985152",
+  "resume_reset_optimizer": true,
+  "architectures": [{"name": "map_mlp", "train_gpu": 7, "evaluation_gpu": 7}],
+  "rewards": {"lava_penalty": 2},
+  "ppo": {
+    "num_envs": 512, "num_steps": 64, "num_minibatches": 8, "update_epochs": 4,
+    "layer_size": 512, "map_global_readout": true, "optimistic_resets": true,
+    "lr": 0.000003, "anneal_lr": false,
+    "action_branch_bank": "concept_mapping/runs/v2_action_branch_pilot/bank.npz",
+    "action_branch_coef": 0.05
+  },
+  "checkpoint_milestones": [12201033728],
+  "budget": {"max_steps": 12204179456, "max_hours": 4, "evaluation_reserve_minutes": 40},
+  "evaluation": {
+    "common_checkpoints": {"parent": 12199985152},
+    "common_episodes": 512, "final_episodes": 512, "batch": 128, "seed": 481209,
+    "world_seeds_file": "concept_mapping/runs/v2_action_branch_pilot/heldout.json",
+    "defer_until_training_complete": true
+  },
+  "wandb_project": "Craftax_Baselines", "wandb_entity": "synaderi-uc-davis"
+}

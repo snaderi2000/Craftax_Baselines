@@ -1,0 +1,24 @@
+{
+  "study_type": "fresh_epo_pair",
+  "name": "fresh_epo_overnight",
+  "seed": 119,
+  "arms": {"epo": [0, 1, 2, 3], "ppo": [4, 5, 6, 7]},
+  "budget": {
+    "max_hours": 8, "evaluation_reserve_minutes": 30, "benchmark_fraction": 0.94,
+    "target_increment": 250000000, "ceiling": 12000000000
+  },
+  "online": {
+    "width": 256, "num_envs": 2048, "num_steps": 64, "minibatches": 8, "update_epochs": 4,
+    "learning_rate": 0.0002, "learning_rate_final_fraction": 0.15,
+    "gamma": 0.99, "gae_lambda": 0.8, "clip_eps": 0.2, "entropy_coef": 0.01,
+    "value_coef": 0.5, "max_grad_norm": 1.0, "death_penalty": 0, "lava_penalty": 2,
+    "population_size": 8, "gene_dim": 16, "elite_count": 2, "mutation_std": 0.15,
+    "conditioning_scale": 0.35, "fitness_bonus": 22.0, "generation_updates": 64,
+    "min_episodes": 32, "log_every": 10, "checkpoints": [], "max_steps": 12000000000
+  },
+  "evaluation": {
+    "development_seed": 2026112901, "final_seed": 2026112902, "development_worlds": 256,
+    "final_worlds": 2048, "batch_size": 64, "max_steps": 10000,
+    "early_checkpoint": 500000000
+  }
+}

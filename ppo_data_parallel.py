@@ -37,8 +37,9 @@ def validate_data_parallel(config, available_devices=None):
                 'AUX_COEF', 'ID_PRACTICE', 'ID_PRACTICE_ARCHIVE_FROM',
                 'CLUSTER_FREE_PRACTICE', 'DIAMOND_DRILLS', 'DIAMOND_CURRICULUM',
                 'CULTURE_DIAMOND_ORACLE', 'LEARNING_PROGRAM', 'LEARNING_PROGRAM_GRAPH',
-                'COMPONENT_INIT_FROM', 'RESET_SEED_BANK', 'RESUME_RESET_OPTIMIZER')
+                'COMPONENT_INIT_FROM', 'RESET_SEED_BANK')
             if (any(config.get(key) for key in unsupported)
+                    or (config.get('RESUME_RESET_OPTIMIZER') and not config.get('MAP_V1_TRAIN_ALL'))
                     or config.get('LEARNING_PROGRAM_GRAPH') is not None
                     or config.get('AUX_TASK', 'none') != 'none'
                     or config.get('TRAIN_COMPONENT', 'both') != 'both'):

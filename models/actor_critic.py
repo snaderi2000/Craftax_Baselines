@@ -337,7 +337,7 @@ class ActorCritic(nn.Module):
     activation: str = "tanh"
 
     @nn.compact
-    def __call__(self, x, *, input_offsets=None, from_first_hidden=False):
+    def __call__(self, x, *, input_offsets=None, from_first_hidden=False, return_features=False):
         if self.activation == "relu":
             activation = nn.relu
         else:
@@ -368,10 +368,12 @@ class ActorCritic(nn.Module):
         )(actor_mean)
         actor_mean = activation(actor_mean)
 
-        actor_mean = nn.Dense(
-            self.action_dim, name='Dense_3', kernel_init=orthogonal(0.01), bias_init=constant(0.0)
-        )(actor_mean)
-        pi = distrax.Categorical(logits=actor_mean)
+        actor_features = actor_mean
+        if not return_features:
+            actor_mean = nn.Dense(
+                self.action_dim, name='Dense_3', kernel_init=orthogonal(0.01), bias_init=constant(0.0)
+            )(actor_features)
+            pi = distrax.Categorical(logits=actor_mean)
 
         if from_first_hidden:
             critic = x[..., 1, :]
@@ -398,6 +400,8 @@ class ActorCritic(nn.Module):
         )(critic)
         critic = activation(critic)
 
+        if return_features:
+            return actor_features, critic
         critic = nn.Dense(1, name='Dense_7', kernel_init=orthogonal(1.0), bias_init=constant(0.0))(
             critic
         )

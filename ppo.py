@@ -150,6 +150,18 @@ def make_train(config):
     if not np.isfinite(temperature) or temperature<=0:
         raise ValueError('POLICY_TEMPERATURE must be finite and strictly positive')
     learning_program = config.get('LEARNING_PROGRAM_GRAPH')
+    prediction_enabled = config.get('AUX_TASK', 'none') != 'none' and config.get('AUX_COEF', 0) > 0
+    transition_contrast_enabled = prediction_enabled and config['AUX_TASK'] == 'transition_contrast'
+    if transition_contrast_enabled:
+        import transition_contrast
+
+        def prediction_loss_fn(params, batch):
+            return transition_contrast.loss_metrics(params, batch)[0]
+    elif prediction_enabled:
+        from aux_prediction import loss as prediction_loss
+
+        def prediction_loss_fn(params, batch):
+            return prediction_loss(params, batch, config['AUX_TASK'])
     config["START_TIMESTEPS"] = config.get("START_TIMESTEPS", 0)
     config["TOTAL_UPDATES"] = (
         config["TOTAL_TIMESTEPS"] // config["NUM_STEPS"] // config["NUM_ENVS"]
@@ -299,7 +311,7 @@ def make_train(config):
                 optax.clip_by_global_norm(config["MAX_GRAD_NORM"]),
                 optax.adam(config["LR"], eps=1e-5),
             )
-        if config.get('MAP_V1_ATTENTION_ADAPTER'):
+        if config.get('MAP_V1_ATTENTION_ADAPTER') and not config.get('MAP_V1_TRAIN_ALL'):
             from models.actor_critic_board_transfer import adapter_only_optimizer
             tx = adapter_only_optimizer(tx)
         if config.get("STONE_PROBE"):
@@ -314,7 +326,9 @@ def make_train(config):
         if config.get("TARGETED_OUTCOME_AUX_COEF", 0) > 0:
             from targeted_outcome import initialize_head
             network_params = initialize_head(network_params,jax.random.fold_in(rng,7001),config["LAYER_SIZE"])
-        if config.get("AUX_TASK", "none") != "none" and config.get("AUX_COEF", 0) > 0:
+        if transition_contrast_enabled:
+            network_params = transition_contrast.initialize_head(network_params, jax.random.fold_in(rng, 9001))
+        elif prediction_enabled:
             from aux_prediction import initialize_head
             network_params = initialize_head(network_params, jax.random.fold_in(rng, 9001),
                                              config["LAYER_SIZE"], config["AUX_TASK"])
@@ -401,6 +415,28 @@ def make_train(config):
             config["COMPONENT_INIT_STEP"], items=restore_item
         )
 
+    branch_data = None
+    if config.get('ACTION_BRANCH_BANK'):
+        if restored_train_state is None or parallel_active(config) or learning_program is not None:
+            raise ValueError('Action branch supervision needs a single-device PPO continuation')
+        with np.load(config['ACTION_BRANCH_BANK']) as bank:
+            obs, actions, wins = (bank[k] for k in ('observations','actions','wins'))
+        if (obs.ndim != 2 or obs.shape[1:] != env.observation_space(env_params).shape
+                or actions.shape != (len(obs), 2) or wins.shape[:2] != actions.shape
+                or wins.ndim != 3 or wins.shape[2] == 0 or wins.dtype != np.bool_
+                or not np.isfinite(obs).all() or not np.issubdtype(actions.dtype, np.integer)
+                or np.any(actions < 0) or np.any(actions >= env.action_space(env_params).n)
+                or np.any(actions[:,0] == actions[:,1])):
+            raise ValueError('Invalid observations, action pairs or branch outcomes')
+        win_rates = wins.mean(axis=2)
+        difference = win_rates[:,0] - win_rates[:,1]
+        if not np.any(difference):
+            raise ValueError('No informative branch comparisons')
+        obs, actions = jnp.asarray(obs), jnp.asarray(actions)
+        reference_pi, _ = network.apply(restored_train_state.params, obs)
+        scores = jnp.take_along_axis(reference_pi.logits, actions, axis=1)
+        branch_data = (obs, actions, jnp.asarray(difference, jnp.float32), scores[:,0]-scores[:,1])
+
     culture_memory = None
     culture_encoder_params = None
     if config.get("CULTURE_PATH"):
@@ -472,7 +508,7 @@ def make_train(config):
         }
         if learning_program is not None:
             ex_state['learning_memory'] = jnp.zeros(4, dtype=jnp.float32)
-        if config.get("AUX_TASK", "none") != "none" and config.get("AUX_COEF", 0) > 0:
+        if prediction_enabled and not transition_contrast_enabled:
             from aux_prediction import projection
             ex_state['aux_projection'] = projection(env.observation_space(env_params).shape[0],
                                                      config["AUX_TARGET_SEED"])
@@ -762,16 +798,21 @@ def make_train(config):
             aux_batch = None
             aux_valid_fraction = jnp.asarray(0.)
             aux_positive_fraction = jnp.asarray(0.)
-            if config.get("AUX_TASK", "none") != "none" and config.get("AUX_COEF", 0) > 0:
-                from aux_prediction import targets as prediction_targets, sample_batch
-                data = prediction_targets(traj_batch.obs, traj_batch.next_obs, traj_batch.action,
-                    traj_batch.reward_e, traj_batch.done, config["AUX_TASK"],
-                    config["AUX_HORIZON"], ex_state['aux_projection'])
-                aux_valid_fraction = data[-1].mean()
-                if config["AUX_TASK"] == 'event':
-                    aux_positive_fraction = (data[3][..., 0] * data[-1]).sum() / jnp.maximum(data[-1].sum(), 1)
-                aux_batch = sample_batch(data, jax.random.fold_in(
-                    jax.random.PRNGKey(config["SEED"] + 9002), update_step), config["AUX_BATCH"])
+            if prediction_enabled:
+                batch_key = jax.random.fold_in(jax.random.PRNGKey(config["SEED"] + 9002), update_step)
+                if transition_contrast_enabled:
+                    aux_batch = transition_contrast.make_batch(traj_batch.obs, traj_batch.next_obs,
+                        traj_batch.action, traj_batch.done, batch_key, config["AUX_BATCH"])
+                    aux_valid_fraction = aux_batch.valid.mean()
+                else:
+                    from aux_prediction import targets as prediction_targets, sample_batch
+                    data = prediction_targets(traj_batch.obs, traj_batch.next_obs, traj_batch.action,
+                        traj_batch.reward_e, traj_batch.done, config["AUX_TASK"],
+                        config["AUX_HORIZON"], ex_state['aux_projection'])
+                    aux_valid_fraction = data[-1].mean()
+                    if config["AUX_TASK"] == 'event':
+                        aux_positive_fraction = (data[3][..., 0] * data[-1]).sum() / jnp.maximum(data[-1].sum(), 1)
+                    aux_batch = sample_batch(data, batch_key, config["AUX_BATCH"])
                 aux_batch = jax.tree.map(lambda x: x.reshape((config["NUM_MINIBATCHES"], -1) + x.shape[1:]), aux_batch)
             if config.get("STONE_PROBE"):
                 from stone_outcome import append_replay,sample_replay,outcome_loss
@@ -928,9 +969,10 @@ def make_train(config):
                             from targeted_outcome import outcome_loss as targeted_loss
                             targeted_outcome_loss = targeted_loss(params,targeted_outcome_minibatch)
                         prediction_loss = jnp.asarray(0.)
-                        if config.get("AUX_TASK", "none") != "none" and config["AUX_COEF"] > 0:
-                            from aux_prediction import loss as prediction_loss_fn
-                            prediction_loss = prediction_loss_fn(params, aux_minibatch, config["AUX_TASK"])
+                        if transition_contrast_enabled:
+                            prediction_loss, contrast_accuracy = transition_contrast.loss_metrics(params, aux_minibatch)
+                        elif prediction_enabled:
+                            prediction_loss = prediction_loss_fn(params, aux_minibatch)
                         total_loss = (
                             loss_actor
                             + config["VF_COEF"] * value_loss
@@ -942,6 +984,15 @@ def make_train(config):
                             + config.get("TARGETED_OUTCOME_AUX_COEF",0.) * targeted_outcome_loss
                             + config.get("AUX_COEF", 0.) * prediction_loss
                         )
+                        if branch_data is not None:
+                            key = jax.random.fold_in(jax.random.PRNGKey(config['SEED']), train_state.step)
+                            indices = jax.random.randint(key, (32,), 0, len(branch_data[0]))
+                            states, actions, gap, reference = (x[indices] for x in branch_data)
+                            branch_pi, _ = network.apply(params, states)
+                            scores = jnp.take_along_axis(branch_pi.logits, actions, axis=1)
+                            margin = scores[:,0] - scores[:,1] - reference
+                            loss = (jnp.abs(gap) * jax.nn.softplus(-jnp.sign(gap)*margin)).mean()
+                            total_loss = total_loss + config['ACTION_BRANCH_COEF'] * loss
                         if learning_program is not None:
                             from learning_rule.runtime import program_loss
                             total_loss = program_loss(learning_program, log_prob,
@@ -951,16 +1002,18 @@ def make_train(config):
                                 config['CLIP_EPS'], config['VF_COEF'], config['ENT_COEF'])
                         approx_kl = ((ratio - 1) - (log_prob - traj_batch.log_prob)).mean()
                         clip_fraction = (jnp.abs(ratio - 1) > config["CLIP_EPS"]).mean()
-                        return total_loss, (value_loss, loss_actor, entropy, culture_loss,stone_loss,reward_sign_loss,multi_outcome_loss,targeted_outcome_loss,prediction_loss,approx_kl,clip_fraction)
+                        terms = (value_loss, loss_actor, entropy, culture_loss,stone_loss,reward_sign_loss,multi_outcome_loss,targeted_outcome_loss,prediction_loss,approx_kl,clip_fraction)
+                        if transition_contrast_enabled:
+                            terms += (contrast_accuracy,)
+                        return total_loss, terms
 
                     grad_fn = jax.value_and_grad(_loss_fn, has_aux=True)
                     (total_loss, auxiliary), grads = grad_fn(
                         train_state.params, traj_batch, advantages, targets
                     )
                     gradient_ratio = jnp.asarray(0.)
-                    if config.get("AUX_TASK", "none") != "none" and config["AUX_COEF"] > 0:
-                        from aux_prediction import loss as prediction_loss_fn
-                        aux_grads = jax.grad(prediction_loss_fn)(train_state.params, aux_minibatch, config["AUX_TASK"])
+                    if prediction_enabled:
+                        aux_grads = jax.grad(prediction_loss_fn)(train_state.params, aux_minibatch)
                         ppo_grads = jax.tree.map(lambda g, a: g - config["AUX_COEF"] * a, grads, aux_grads)
                         gradient_ratio = config["AUX_COEF"] * optax.global_norm(aux_grads) / jnp.maximum(optax.global_norm(ppo_grads), 1e-8)
                     grads = _mask_component_gradients(
@@ -969,7 +1022,11 @@ def make_train(config):
                     grads = replicate(grads, config)
                     train_state = replicate(train_state.apply_gradients(grads=grads),config)
 
-                    losses = (total_loss, auxiliary + (gradient_ratio,))
+                    if transition_contrast_enabled:
+                        auxiliary = auxiliary[:-1] + (gradient_ratio, auxiliary[-1])
+                    else:
+                        auxiliary += (gradient_ratio,)
+                    losses = (total_loss, auxiliary)
                     return train_state, losses
 
                 (
@@ -1027,6 +1084,12 @@ def make_train(config):
                 / traj_batch.info["returned_episode"].sum(),
                 traj_batch.info,
             )
+            if branch_data is not None:
+                obs, actions, gap, reference = branch_data
+                pi, _ = network.apply(train_state.params, obs)
+                scores = jnp.take_along_axis(pi.logits, actions, axis=1)
+                preferred_shift = gap * (scores[:,0] - scores[:,1] - reference)
+                metric['branch/preferred_log_odds_shift'] = preferred_shift.sum() / jnp.abs(gap).sum()
             if config.get('RECOVERY_BANK'):
                 metric['practice/recovery_step']=traj_batch.info['practice/recovery_step'].mean()
                 metric['practice/start']=traj_batch.info['practice/start'].sum()
@@ -1086,6 +1149,9 @@ def make_train(config):
             for name, value in zip(["value_loss", "policy_loss", "entropy", "culture_loss","stone_prediction_loss","reward_sign_prediction_loss","multi_outcome_prediction_loss","targeted_outcome_prediction_loss","aux_prediction_loss","approx_kl","clip_fraction","aux_to_ppo_gradient_ratio"], loss_info[1]):
                 metric["training/" + name] = value.mean()
             metric['aux/valid_fraction'] = aux_valid_fraction
+            if transition_contrast_enabled:
+                metric['training/transition_accuracy'] = loss_info[1][-1].mean()
+                metric['training/transition_valid_fraction'] = aux_valid_fraction
             metric['aux/event_positive_fraction'] = aux_positive_fraction
             metric['training/optimized_loss'] = loss_info[0].mean()
             if learning_program is not None:
@@ -1399,6 +1465,8 @@ def run_ppo(config):
         raise ValueError('Player-query attention requires the board-only policy')
     if config.get('MAP_V1_ATTENTION_ADAPTER') and not (config.get('MAP_V1_IMITATION_INIT') or config.get('RESUME_FROM')):
         raise ValueError('The frozen V1 decision layers need an imitation or PPO checkpoint')
+    if config.get('MAP_V1_TRAIN_ALL') and not config.get('MAP_V1_ATTENTION_ADAPTER'):
+        raise ValueError('Full V1 fine-tuning requires the V1 board attention adapter')
     if config.get('MAP_SINGLE_READOUT') and (not config.get('MAP_GLOBAL_READOUT') or config.get('MAP_FULL_TERRAIN')):
         raise ValueError('Single-map policy requires observed-only global map input')
     if config.get('MAP_FULL_TERRAIN') and not config.get('MAP_GLOBAL_READOUT'):
@@ -1440,7 +1508,9 @@ def run_ppo(config):
         if (config['AUX_COEF'] < 0 or not np.isfinite(config['AUX_COEF'])
                 or config['AUX_HORIZON'] not in (1, 4, 16)
                 or config['AUX_HORIZON'] > config['NUM_STEPS']
-                or (config['AUX_TASK'] == 'inverse' and config['AUX_HORIZON'] != 1)
+                or (config['AUX_TASK'] in ('inverse', 'transition_contrast') and config['AUX_HORIZON'] != 1)
+                or (config['AUX_TASK'] == 'transition_contrast'
+                    and (config['NUM_STEPS'] < 2 or config.get('SYMBOLIC_ENCODER', 'mlp') != 'mlp'))
                 or config['AUX_BATCH'] < config['NUM_MINIBATCHES']
                 or config['AUX_BATCH'] % config['NUM_MINIBATCHES']):
             raise ValueError('Invalid auxiliary recipe or batch size')
@@ -1752,7 +1822,8 @@ if __name__ == "__main__":
     parser.add_argument('--map_spatial_regions', action='store_true', help='Read the full live view and an ordered 8x8x32 regional terrain grid.')
     parser.add_argument('--map_board_only', action='store_true', help='Read one fixed observed world board with visible entities and a player marker.')
     parser.add_argument('--map_board_attention', action='store_true', help='Add a player-conditioned attention read of the fixed board.')
-    parser.add_argument('--map_v1_attention_adapter', action='store_true', help='Train only the board adapter feeding frozen V1 decision layers.')
+    parser.add_argument('--map_v1_attention_adapter', action='store_true', help='Use the board adapter feeding V1 decision layers.')
+    parser.add_argument('--map_v1_train_all', action='store_true', help='Jointly train the terrain embedding, board adapter and V1 decision layers.')
     parser.add_argument('--map_v1_imitation_init', help='Initialize PPO weights from a frozen-V1 imitation checkpoint with fresh Adam state.')
     parser.add_argument('--map_fine_shortcut', action='store_true', help='Add a gated, ordered path from the 16x16 map features.')
     parser.add_argument('--map_landmarks',choices=('masked','locations','events'))
@@ -1803,6 +1874,8 @@ if __name__ == "__main__":
     )
     parser.add_argument('--recovery_bank',type=str)
     parser.add_argument('--recovery_probability',type=float,default=0.)
+    parser.add_argument('--action_branch_bank', help='Paired simulator outcomes for auxiliary policy training')
+    parser.add_argument('--action_branch_coef', type=float, default=0.)
     parser.add_argument('--reset_seed_bank',type=str,default=None,
         help='Optional JSON world_seeds bank; uniformly sample original-generator worlds on reset.')
     parser.add_argument(
@@ -1826,7 +1899,7 @@ if __name__ == "__main__":
     parser.add_argument("--run_name", type=str, default=None)
     parser.add_argument('--local_output_dir', type=str, default=None,
                         help='Save final checkpoints and scalar metrics locally, including with --no-use_wandb')
-    parser.add_argument('--aux_task', choices=('none', 'inverse', 'observation_delta', 'stats_delta', 'event'), default='none')
+    parser.add_argument('--aux_task', choices=('none', 'inverse', 'observation_delta', 'stats_delta', 'event', 'transition_contrast'), default='none')
     parser.add_argument('--aux_horizon', type=int, default=1)
     parser.add_argument('--aux_coef', type=float, default=0.)
     parser.add_argument('--aux_batch', type=int, default=256)

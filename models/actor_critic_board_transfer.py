@@ -34,7 +34,10 @@ class BoardAttentionAdapter(nn.Module):
         address = jnp.arange(GLOBAL_MAP_SIZE**2)
         offsets = jnp.stack((address//GLOBAL_MAP_SIZE - (pos//GLOBAL_MAP_SIZE)[..., None],
                              address%GLOBAL_MAP_SIZE - (pos%GLOBAL_MAP_SIZE)[..., None]), axis=-1)
-        relative = jnp.sign(offsets)*jnp.log1p(jnp.abs(offsets))/jnp.log(float(GLOBAL_MAP_SIZE))
+        max_offset = GLOBAL_MAP_SIZE - 1
+        axis_offsets = jnp.arange(-max_offset, max_offset + 1)
+        relative_table = jnp.sign(axis_offsets) * jnp.log1p(jnp.abs(axis_offsets)) / jnp.log(float(GLOBAL_MAP_SIZE))
+        relative = relative_table[offsets + max_offset]
         fields = jnp.concatenate((cells, relative), axis=-1)
         # The serialized player scalars belong to the marker cell.
         marked = jnp.take_along_axis(cells, pos[..., None, None], axis=-2)[..., 0, :]
@@ -49,8 +52,10 @@ class BoardAttentionAdapter(nn.Module):
         logits = jnp.einsum('...hc,...nc->...hn', query, fields)/jnp.sqrt(float(fields.shape[-1]))
         # Gaussian position biases. Every head can read every observed cell.
         # The term constant across cells cancels inside each head's softmax.
-        distance = (jnp.sum(offsets**2, axis=-1)[..., None, :] -
-                    2*jnp.einsum('...nd,hd->...hn', offsets, centers))
+        # Direct products let XLA fuse the two-coordinate calculation in the backward pass.
+        center_projection = (offsets[..., None, :, 0] * centers[:, 0, None]
+                             + offsets[..., None, :, 1] * centers[:, 1, None])
+        distance = jnp.sum(offsets**2, axis=-1)[..., None, :] - 2 * center_projection
         logits -= distance / (2*jnp.exp(2*jnp.clip(log_radius, -3., 6.))[:, None])
         weights = nn.softmax(jnp.where((ids != 0)[..., None, :], logits, -1e9), axis=-1)
         pooled = jnp.einsum('...hn,...nc->...hc', weights, fields)

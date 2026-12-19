@@ -1,0 +1,38 @@
+{
+  "study_type": "trajectory_concepts",
+  "name": "trail_trajectory20_overnight",
+  "hours": 8,
+  "seeds": [71, 72],
+  "prior_study": "concept_mapping/runs/wide_sru_concepts16_overnight/long/status.json",
+  "parent_config": "concept_mapping/runs/wide_sru_20p2b_fading_trail/trail/gru/inference_config.json",
+  "parent_checkpoint": "concept_mapping/runs/wide_sru_20p2b_fading_trail/trainer/wandb/run-20261128_025832-eefdab04/files/policies/20499922944",
+  "offline": {
+    "seed": 356711,
+    "epochs": 4,
+    "batch_size": 128
+  },
+  "commands": {
+    "worlds": 256,
+    "batch": 32,
+    "seed": 714865,
+    "anchor_times": [0, 100, 320, 700, 1400]
+  },
+  "online": {
+    "num_envs": 256,
+    "num_segments": 8,
+    "segment_length": 20,
+    "max_steps": 102400000,
+    "checkpoints": [10240000, 40960000, 102400000],
+    "learning_rate": 0.0001,
+    "gamma": 0.997,
+    "gae_lambda": 0.90,
+    "entropy_coef": 0.01,
+    "update_epochs": 4,
+    "minibatches": 8,
+    "eval_seed": 867419,
+    "eval_worlds": 2048,
+    "intermediate_worlds": 512,
+    "eval_batch": 128,
+    "max_hours": 7.5
+  }
+}

@@ -1,0 +1,64 @@
+{
+  "study_type": "fresh_epo_pair",
+  "name": "fresh_epo_observation_gene_10h",
+  "seed": 119,
+  "arms": {
+    "epo": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "ppo": [
+      4,
+      5,
+      6,
+      7
+    ]
+  },
+  "budget": {
+    "max_hours": 10,
+    "evaluation_reserve_minutes": 30,
+    "benchmark_fraction": 0.94,
+    "target_increment": 500000000,
+    "ceiling": 30000000000
+  },
+  "online": {
+    "width": 256,
+    "num_envs": 2048,
+    "num_steps": 64,
+    "minibatches": 8,
+    "update_epochs": 4,
+    "learning_rate": 0.0002,
+    "learning_rate_final_fraction": 0.15,
+    "gamma": 0.99,
+    "gae_lambda": 0.8,
+    "clip_eps": 0.2,
+    "entropy_coef": 0.01,
+    "value_coef": 0.5,
+    "max_grad_norm": 1.0,
+    "death_penalty": 0,
+    "lava_penalty": 2,
+    "population_size": 63,
+    "gene_dim": 32,
+    "log_every": 10,
+    "checkpoints": [],
+    "max_steps": 30000000000,
+    "observation_gene": true,
+    "evolution_warmup_steps": 200000000,
+    "evolution_interval_steps": 20000000
+  },
+  "evaluation": {
+    "development_seed": 2026113001,
+    "final_seed": 2026113002,
+    "development_worlds": 256,
+    "final_worlds": 2048,
+    "batch_size": 64,
+    "max_steps": 10000,
+    "early_checkpoint": 500000000
+  },
+  "upstream": {
+    "repo": "https://github.com/YifanSu1301/EPO",
+    "commit": "17c48efab01bb73ee2d359f3eab7b6268070f599"
+  }
+}

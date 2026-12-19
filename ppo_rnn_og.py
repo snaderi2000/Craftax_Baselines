@@ -103,7 +103,7 @@ class ActorCriticRNN(nn.Module):
     config: Dict
 
     @nn.compact
-    def __call__(self, hidden, x, *, return_memory=False):
+    def __call__(self, hidden, x, *, return_memory=False, features_only=False, stored_q=None, return_q=False, stored_world=None, return_world=False):
         if self.config.get('NEURAL_MAP_CHANNELS', 0):
             if return_memory:
                 raise ValueError('Recurrent sequence readout requires the standard GRU/SRU.')
@@ -156,6 +156,8 @@ class ActorCriticRNN(nn.Module):
         if self.config.get('GRU_CONCAT_OBSERVATION', False):
             embedding = jnp.concatenate((observation_embedding, embedding), axis=-1)
 
+        if features_only:
+            return embedding
         actor_mean = nn.Dense(
             self.config["LAYER_SIZE"],
             kernel_init=orthogonal(2),
@@ -172,6 +174,27 @@ class ActorCriticRNN(nn.Module):
             self.action_dim, kernel_init=orthogonal(0.01), bias_init=constant(0.0)
         )(actor_mean)
 
+        if self.config.get('Q_REPLAY_MODE'):
+            from models.replay_q import ActionValues, raw_observation
+            q_input = raw_observation(x[0]) if self.config.get('Q_REPLAY_INPUT') == 'raw' else embedding
+            categorical = self.config.get('Q_REPLAY_DISTRIBUTION') == 'c51'
+            q = (ActionValues(self.action_dim,categorical=categorical,name='action_values')(jax.lax.stop_gradient(q_input))
+                 if stored_q is None else stored_q)
+            beta = self.param('q_beta',nn.initializers.zeros,())
+            raw_logits = actor_mean
+            if self.config['Q_REPLAY_MODE'] == 'guided':
+                actor_mean = actor_mean + beta * jax.lax.stop_gradient(q)
+        if self.config.get('LOOPED_WORLD_MODEL'):
+            from models.looped_symbolic_world import SymbolicWorld
+            if stored_world is None:
+                action_ids = jnp.broadcast_to(jnp.arange(self.action_dim), actor_mean.shape)
+                world_features = SymbolicWorld(name='symbolic_world')(x[0], action_ids)
+            else:
+                world_features = stored_world
+            bias = nn.Dense(1, use_bias=False, kernel_init=nn.initializers.zeros,
+                            name='world_readout')(jax.lax.stop_gradient(world_features))[...,0]
+            base_logits = actor_mean
+            actor_mean = actor_mean + bias
         pi = distrax.Categorical(logits=actor_mean)
 
         critic = nn.Dense(
@@ -191,6 +214,10 @@ class ActorCriticRNN(nn.Module):
         )
 
         outputs = (hidden, pi, jnp.squeeze(critic, axis=-1))
+        if return_world:
+            return (*outputs, world_features, base_logits)
+        if return_q:
+            return (*outputs, q, raw_logits)
         return (*outputs, memory_sequence) if return_memory else outputs
 
 
@@ -207,8 +234,13 @@ class Transition(NamedTuple):
 def recurrent_ppo_loss(params, network, init_hstate, traj_batch, gae, targets, config, decoder=None):
     """PPO loss over a GLOBAL recurrent minibatch, including normalization."""
     outputs = network.apply(params, init_hstate, (traj_batch.obs, traj_batch.done),
-                            **({'return_memory': True} if decoder is not None else {}))
+                            **({'return_memory': True} if decoder is not None else {}),
+                            **({'stored_world':traj_batch.info['world_features']} if config.get('LOOPED_WORLD_MODEL') else {}),
+                            **({'stored_q':traj_batch.info['action_q']} if config.get('Q_REPLAY_MODE') else {}))
     _, pi, value = outputs[:3]
+    if config.get("SEARCH_LEAF_WEIGHT") is not None:
+        from models.one_step_search import with_search_bias
+        pi = with_search_bias(pi, traj_batch.info["search_bias"])
     log_prob = pi.log_prob(traj_batch.action)
     value_pred_clipped = traj_batch.value + (value-traj_batch.value).clip(
         -config['CLIP_EPS'], config['CLIP_EPS'])
@@ -275,6 +307,10 @@ def make_train(config):
     env = with_map_memory(env, config)
     from symbolic_motion_inputs import with_motion_inputs
     env = with_motion_inputs(env, config)
+    use_search = config.get("SEARCH_LEAF_WEIGHT") is not None
+    if use_search:
+        from models.one_step_search import leaf_weight, search_bias, with_search_bias
+        search_env = env
     use_map = config.get('SRU_MAP_COEF', 0.) > 0
     if use_map:
         from models.sru_map_reconstruction import TargetWrapper, MapTrainState, init_decoder, sample_queries, STRIDE, QUERY_COUNT
@@ -323,8 +359,17 @@ def make_train(config):
                 or not 0 < config['SRU_LR_FINAL_FRACTION'] <= 1):
             raise ValueError('SRU learning-rate schedule requires aligned start/end steps, a positive floor, and fixed base rates')
 
+    initial_alpha = config.get("NETWORK_IDBD_INITIAL_ALPHA")
+    idbd_rate = config.get("NETWORK_IDBD_META_RATE")
+    if idbd_rate is not None:
+        from network_idbd import network_idbd, curvature_probe, diagnostics, sutton_idbd, sutton_diagnostics
+
     def optimizer():
         lr = linear_schedule if config['ANNEAL_LR'] else config['LR']
+        if initial_alpha is not None:
+            return sutton_idbd(initial_alpha, idbd_rate, config["MAX_GRAD_NORM"])
+        if idbd_rate is not None:
+            return network_idbd(lr, idbd_rate, config["MAX_GRAD_NORM"])
         if use_sru:
             from models.sru_gru import make_optimizer
             return make_optimizer(config, lr)
@@ -332,7 +377,15 @@ def make_train(config):
                            optax.adam(lr, eps=1e-5))
 
     use_ctec=config.get('CTEC_COEF',0.)>0
-    if use_ctec:
+    use_q = bool(config.get('Q_REPLAY_MODE'))
+    use_world = bool(config.get('LOOPED_WORLD_MODEL'))
+    if use_world:
+        from models import looped_symbolic_world
+        state_class = looped_symbolic_world.WorldTrainState
+    elif use_q:
+        from models import replay_q
+        state_class = replay_q.QTrainState
+    elif use_ctec:
         from ctec import ExplorationTrainState, initialize, update_curiosity
         state_class=ExplorationTrainState
     elif use_replay:
@@ -340,7 +393,12 @@ def make_train(config):
         state_class = ReplayTrainState
     else:state_class=MapTrainState if use_map else TrainState
 
-    def extra_state(key):
+    def extra_state(key, params):
+        if use_world:
+            return dict(world_opt=looped_symbolic_world.optimizer.init(params['params']['symbolic_world']))
+        if use_q:
+            q = params['params']['action_values']
+            return dict(target_q=q,q_optimizer=replay_q.optimizer.init(q))
         if use_replay:
             shape = (config['NUM_ENVS'], SLOTS)
             return dict(replay_keys=jnp.zeros((*shape, 2), jnp.uint32), replay_failures=jnp.zeros(shape, jnp.int32))
@@ -359,7 +417,7 @@ def make_train(config):
             initialize_recurrent_carry(1,config),
             (jnp.zeros((1,1,*env.observation_space(env_params).shape)),jnp.zeros((1,1),bool)))
         template=state_class.create(apply_fn=restore_net.apply,params=restore_params,tx=optimizer(),
-            **extra_state(jax.random.PRNGKey(0)))
+            **extra_state(jax.random.PRNGKey(0),restore_params))
         checkpoint_path=os.path.join(config['RESUME_FROM'],str(config['RESUME_STEP']))
         if os.path.isdir(os.path.join(checkpoint_path,'default')):
             checkpoint_path=os.path.join(checkpoint_path,'default')
@@ -411,7 +469,7 @@ def make_train(config):
             apply_fn=network.apply,
             params=network_params,
             tx=optimizer(),
-            **extra_state(jax.random.fold_in(rng,8123)),
+            **extra_state(jax.random.fold_in(rng,8123),network_params),
         )
         if restored_train_state is not None:train_state=restored_train_state
         train_state = replicate(train_state, config)
@@ -426,6 +484,8 @@ def make_train(config):
 
         # TRAIN LOOP
         def _update_step(runner_state, unused):
+            if use_q:
+                runner_state, q_ring, _ = runner_state
             # COLLECT TRAJECTORIES
             def _env_step(runner_state, rollout_index):
                 (
@@ -448,7 +508,21 @@ def make_train(config):
 
                 # SELECT ACTION
                 ac_in = (last_obs[np.newaxis, :], last_done[np.newaxis, :])
-                hstate, pi, value = network.apply(train_state.params, hstate, ac_in)
+                if use_world:
+                    hstate, pi, value, world_features, base_logits = network.apply(
+                        train_state.params,hstate,ac_in,return_world=True)
+                elif use_q:
+                    hstate, pi, value, action_q, raw_logits = network.apply(train_state.params,hstate,ac_in,return_q=True)
+                else:
+                    hstate, pi, value = network.apply(train_state.params, hstate, ac_in)
+                if use_search:
+                    steps = config['START_TIMESTEPS'] + update_step * config['NUM_STEPS'] * config['NUM_ENVS']
+                    weight = leaf_weight(config, steps)
+                    keys = jax.random.split(jax.random.fold_in(_rng, 30719), config['NUM_ENVS'])
+                    bias = search_bias(search_env, network, train_state.params, hstate, env_state.env_state,
+                                       keys, config, weight)
+                    proposal = pi.sample(seed=_rng)
+                    pi = with_search_bias(pi, bias[None])
                 action = pi.sample(seed=_rng)
                 log_prob = pi.log_prob(action)
                 value, action, log_prob = (
@@ -466,6 +540,13 @@ def make_train(config):
                     (obsv, env_state, reward, done, info), 0, config)
                 if use_map:
                     info = dict(info, map_queries=shard_batch(map_queries, 0, config))
+                if use_search:
+                    info = dict(info, search_bias=bias, search_changed=(action != proposal[0]))
+                if use_q:
+                    info = dict(info,action_q=action_q[0],q_changed=pi.mode()[0] != raw_logits[0].argmax(-1))
+                if use_world:
+                    info = dict(info, world_features=world_features[0],
+                                world_changed=pi.mode()[0] != base_logits[0].argmax(-1))
                 transition = Transition(
                     last_done, action, value, reward, log_prob, last_obs, info
                 )
@@ -561,7 +642,13 @@ def make_train(config):
                     # This constraint makes the complete global gradient
                     # available before Optax's global-norm clip and Adam.
                     grads = replicate(grads, config)
-                    if use_sru_schedule:
+                    if idbd_rate is not None:
+                        probe_key = jax.random.fold_in(jax.random.PRNGKey(config["SEED"] ^ 0x49444244), train_state.step)
+                        curvature = curvature_probe(network, train_state.params, jax.tree_util.tree_map(lambda a: a[0], init_hstate),
+                                                    traj_batch.obs, traj_batch.done, probe_key, config["VF_COEF"])
+                        changes, state = train_state.tx.update(grads, train_state.opt_state, train_state.params, curvature=curvature)
+                        train_state = train_state.replace(step=train_state.step+1, params=optax.apply_updates(train_state.params, changes), opt_state=state)
+                    elif use_sru_schedule:
                         train_state = apply_scaled_updates(train_state, grads, lr_scale)
                     else:
                         train_state = train_state.apply_gradients(grads=grads)
@@ -629,8 +716,23 @@ def make_train(config):
             metric = jax.tree.map(
                 lambda x: (x * traj_batch.info["returned_episode"]).sum()
                 / traj_batch.info["returned_episode"].sum(),
-                {k:v for k,v in traj_batch.info.items() if k != 'map_queries'},
+                {k:v for k,v in traj_batch.info.items() if k not in ('map_queries', 'search_bias', 'search_changed','action_q','q_changed','world_features','world_changed')},
             )
+            if use_q:
+                train_state, q_ring, q_metrics = replay_q.update(train_state,q_ring,network,config,
+                    traj_batch,last_obs,last_done,initial_hstate,jax.random.fold_in(rng,1711))
+                abs_q = jnp.abs(traj_batch.info['action_q'])
+                metric['training/q_abs_mean'] = abs_q.mean()
+                metric['training/q_abs_max'] = abs_q.max()
+                metric.update(q_metrics)
+                if config.get('Q_REPLAY_DISTRIBUTION') == 'c51':
+                    best_two, _ = jax.lax.top_k(traj_batch.info['action_q'], 2)
+                    metric['training/q_top_gap'] = (best_two[...,0] - best_two[...,1]).mean()
+                metric.update({'training/q_beta':train_state.params['params']['q_beta'],
+                               'training/q_changed_fraction':traj_batch.info['q_changed'].mean()})
+            if use_search:
+                metric['training/search_changed_fraction'] = traj_batch.info['search_changed'].mean()
+                metric['training/search_bias_rms'] = jnp.sqrt(jnp.square(traj_batch.info['search_bias']).mean())
             if use_replay:
                 ended = traj_batch.info['returned_episode']
                 replayed = traj_batch.info['curriculum/replayed_episode'].astype(bool)
@@ -646,6 +748,15 @@ def make_train(config):
                 metric['training/map_recall_accuracy'] = accuracy.mean()
                 metric['training/map_recall_age100_accuracy'] = long_hits.sum() / jnp.maximum(long_count.sum(), 1)
                 metric['training/map_recall_age100_queries'] = long_count.sum() / config['UPDATE_EPOCHS']
+            if initial_alpha is not None:
+                metric.update(sutton_diagnostics(train_state.opt_state, initial_alpha))
+            elif idbd_rate is not None:
+                metric.update(diagnostics(train_state.opt_state))
+            if use_world:
+                train_state, world_metrics = looped_symbolic_world.update(train_state,traj_batch,last_obs,
+                    last_done,jax.random.fold_in(rng,19407))
+                metric.update(world_metrics)
+                metric['training/wm_changed_fraction'] = traj_batch.info['world_changed'].mean()
             metric.update(curiosity_metrics)
             if use_sru:
                 from models.sru_gru import gate_penalty, warmup_minibatches
@@ -702,6 +813,8 @@ def make_train(config):
                 rng,
                 update_step + 1,
             )
+            if use_q:
+                runner_state = (runner_state,q_ring,update_step+1)
             return runner_state, metric
 
         rng, _rng = jax.random.split(rng)
@@ -714,9 +827,13 @@ def make_train(config):
             _rng,
             0,
         )
+        if use_q:
+            runner_state = (runner_state,replay_q.empty_buffer(config,obsv),0)
         from training_time_limit import run_update_loop
         runner_state, metric = run_update_loop(
             _update_step,runner_state,config['NUM_UPDATES'],config.get('TRAINING_DEADLINE',0.))
+        if use_q:
+            runner_state = runner_state[0]
         return {"runner_state": runner_state, "metric": metric}
 
     return train
@@ -904,6 +1021,15 @@ if __name__ == "__main__":
     parser.add_argument('--local_policy_init')
     parser.add_argument('--motion_inputs',action=argparse.BooleanOptionalAction,default=False,
                         help='Append previous action (17-way one-hot) and actual dx,dy; clear on episode resets.')
+    parser.add_argument('--network_idbd_initial_alpha', type=float)
+    parser.add_argument('--network_idbd_meta_rate', type=float)
+    parser.add_argument('--q_replay_distribution',choices=('c51',))
+    parser.add_argument('--looped_world_model',action='store_true')
+    parser.add_argument('--q_replay_input',choices=('raw',))
+    parser.add_argument('--q_replay_mode',choices=('control','guided'))
+    parser.add_argument('--search_leaf_weight', type=float)
+    parser.add_argument('--search_warmup_steps', type=int, default=2_000_000)
+    parser.add_argument('--search_ramp_steps', type=int, default=8_000_000)
     parser.add_argument('--sru_gru', action='store_true', help='Add an identity-initialized spatial gate to the pretrained GRU.')
     parser.add_argument('--sru_failure_replay', action='store_true', help='Weight and retry failed training worlds until an all-22 episode.')
     parser.add_argument('--sru_warmup_steps', type=int, default=0, help='Additional environment steps training only the SRU gate.')

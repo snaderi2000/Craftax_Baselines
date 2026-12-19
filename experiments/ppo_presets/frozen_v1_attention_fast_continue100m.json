@@ -1,0 +1,24 @@
+{
+  "name": "frozen_v1_attention_fast_continue100m",
+  "seed": 208056,
+  "resume_from": "wandb/run-20261123_235137-71607322/files/policies/20004864",
+  "resume_reset_optimizer": false,
+  "architectures": [{"name": "map_mlp", "train_gpus": [0, 1, 2, 3], "evaluation_gpu": 7}],
+  "rewards": {"lava_penalty": 2.0},
+  "ppo": {
+    "map_global_readout": true, "map_single_readout": true, "map_board_only": true,
+    "map_v1_attention_adapter": true,
+    "num_envs": 256, "num_steps": 64, "num_minibatches": 32, "update_epochs": 4,
+    "layer_size": 512, "lr": 0.00003, "anneal_lr": false,
+    "optimistic_resets": true, "optimistic_reset_ratio": 16
+  },
+  "checkpoint_milestones": [21020672, 45006848, 70008832, 95010816],
+  "budget": {"max_steps": 120012800, "max_hours": 4, "evaluation_reserve_minutes": 20},
+  "evaluation": {
+    "common_checkpoints": {"plus25m": 45006848, "plus50m": 70008832, "plus75m": 95010816},
+    "common_episodes": 64, "final_episodes": 64, "batch": 64, "seed": 209651,
+    "world_seeds_file": "concept_mapping/runs/v6_board_only_imitation_10m/heldout_64.json",
+    "temperatures": [1.0]
+  },
+  "wandb_project": "Craftax_Baselines", "wandb_entity": "synaderi-uc-davis"
+}

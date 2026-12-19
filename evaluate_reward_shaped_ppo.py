@@ -20,7 +20,7 @@ def select_policy_actions(logits,keys,temperature=1.):
     return jax.vmap(lambda p,k:jax.random.categorical(k,p/temperature))(logits,keys)
 
 
-def build_evaluator(env,net,params,cfg,*,seed,batch,world_seeds=None,temperature=1.,max_steps=10000,trace=False,world_frame_stride=None,archive_fields=None,resource_timing=False,coverage_metrics=False):
+def build_evaluator(env,net,params,cfg,*,seed,batch,world_seeds=None,temperature=1.,max_steps=10000,trace=False,world_frame_stride=None,archive_fields=None,resource_timing=False,coverage_metrics=False,search_env=None):
     """Build the shared batched rollout, optionally recording one episode.
 
     Trace mode preserves the evaluation batch and PRNG streams. Its dynamic
@@ -34,6 +34,10 @@ def build_evaluator(env,net,params,cfg,*,seed,batch,world_seeds=None,temperature
     resources = jnp.array([Achievement.COLLECT_DRINK.value, Achievement.COLLECT_DIAMOND.value])
     track_map = resource_timing and cfg.get('MAP_SPATIAL_REGIONS', False)
     recurrent=bool(cfg.get('RECURRENT','MEMORY_TYPE' in cfg))
+    if search_env is not None:
+        from models.one_step_search import leaf_weight, rollout_search_bias
+        weight = leaf_weight(cfg, cfg['SEARCH_CHECKPOINT_STEPS'])
+        search_depth = cfg.get('SEARCH_DEPTH', 1)
     def spectator_fields(raw):
         return dict(map=raw.map.astype(jnp.uint8),player_position=raw.player_position,
             achievements=raw.achievements,**{name:dict(position=getattr(raw,name).position,
@@ -87,6 +91,10 @@ def build_evaluator(env,net,params,cfg,*,seed,batch,world_seeds=None,temperature
                 logits=pi.logits[0];value=value[0]
             else:
                 pi,value=net.apply(params,obs);logits=pi.logits
+            if search_env is not None:
+                plan_keys = jax.vmap(lambda k: jax.random.fold_in(k, 30719))(split[:,1])
+                logits = logits + rollout_search_bias(
+                    search_env, net, params, hidden, state, plan_keys, cfg, weight, search_depth)
             action=select_policy_actions(logits,split[:,1],temperature)
             no,ns,r,d,info=jax.vmap(env.step,in_axes=(0,0,0,None))(split[:,2],state,action,env.default_params)
             active=~finished
@@ -176,6 +184,8 @@ def main():
     p.add_argument('--config-json',type=Path);p.add_argument('--out',type=Path,required=True)
     p.add_argument('--episodes',type=int,default=1024);p.add_argument('--batch',type=int,default=32)
     p.add_argument('--seed',type=int,default=18050)
+    p.add_argument('--search-depth',type=int,default=1,
+                   help='Simulator depth. After the first action each branch follows the greedy actor.')
     p.add_argument('--world-seeds-file',type=Path,help='JSON world_seeds list; reset with PRNGKey(world_seed).')
     p.add_argument('--repeats',type=int,default=1,help='Independent action/dynamics trials per fixed world.')
     p.add_argument('--temperature',type=float,default=1.,help='Sampling temperature; 0 means greedy argmax, 1 preserves normal sampling.')
@@ -194,6 +204,8 @@ def main():
         cfg=_load_wandb_config(args.run_path)
     else:raise ValueError('Provide --run-path or --config-json')
     cfg={k.upper():v for k,v in cfg.items()}
+    if args.search_depth < 1 or (args.search_depth > 1 and cfg.get('SEARCH_LEAF_WEIGHT') is None):
+        p.error('Search depth must be positive, with search enabled for depth greater than one')
     if args.reset_neural_map:cfg['NEURAL_MAP_RESET_EVERY_STEP']=True
     recurrent=bool(cfg.get('RECURRENT','MEMORY_TYPE' in cfg))
     env=make_craftax_env_from_name('Craftax-Classic-Symbolic-v1',auto_reset=False)
@@ -204,6 +216,13 @@ def main():
     env=with_map_memory(env,cfg,track_coverage=coverage_metrics)
     from symbolic_motion_inputs import with_motion_inputs
     env=with_motion_inputs(env,cfg)
+    search_env = None
+    if cfg.get('SEARCH_LEAF_WEIGHT') is not None:
+        from models.one_step_search import make_search_env
+        base = make_craftax_env_from_name('Craftax-Classic-Symbolic-v1',auto_reset=False)
+        search_env = with_motion_inputs(make_search_env(base,cfg),cfg)
+        cfg['SEARCH_CHECKPOINT_STEPS'] = int(args.checkpoint.name)
+        cfg['SEARCH_DEPTH'] = args.search_depth
     if recurrent:
         from ppo_rnn_og import ActorCriticRNN
         net=ActorCriticRNN(17,cfg)
@@ -225,11 +244,18 @@ def main():
     began=time.time()
 
     evaluate=build_evaluator(env,net,params,cfg,seed=args.seed,batch=batch,world_seeds=world_seeds,
-        temperature=args.temperature,resource_timing=True,coverage_metrics=coverage_metrics)
+        temperature=args.temperature,resource_timing=True,coverage_metrics=coverage_metrics,search_env=search_env)
 
     rows=[];executed=0
+    warm_seconds=0.
+    warm_live_steps=warm_executed_steps=0
     for offset in range(0,args.episodes,batch):
+        batch_began=time.perf_counter()
         t,finished,returns,shaped,lengths,ach,lava,other_death,timeout,first,*map_times=jax.device_get(evaluate(jnp.arange(offset,offset+batch)))
+        if offset:
+            warm_seconds+=time.perf_counter()-batch_began
+            warm_live_steps+=int(lengths[:min(batch,args.episodes-offset)].sum())
+            warm_executed_steps+=int(t)*batch
         if coverage_metrics:
             coverage = map_times.pop()
         executed+=int(t)*batch
@@ -285,6 +311,14 @@ def main():
         sru_gru=cfg.get('SRU_GRU',False),
         world_view=cfg.get('WORLD_VIEW'),local_policy_init=cfg.get('LOCAL_POLICY_INIT'),
         motion_inputs=cfg.get('MOTION_INPUTS',False),
+        **({'search_leaf_weight':cfg['SEARCH_LEAF_WEIGHT'],
+            'search_warmup_steps':cfg['SEARCH_WARMUP_STEPS'],
+            'search_ramp_steps':cfg['SEARCH_RAMP_STEPS'],
+            'search_depth':args.search_depth,
+            'search_continuation':'greedy actor' if args.search_depth>1 else None,
+            'evaluation_warm_seconds':warm_seconds,
+            'evaluation_warm_live_steps':warm_live_steps,
+            'evaluation_warm_executed_steps':warm_executed_steps} if search_env is not None else {}),
         max_episode_steps=10000,death_penalty=cfg.get('DEATH_PENALTY',0.),
         lava_penalty=cfg.get('LAVA_PENALTY',0.),
         diamond_reward=cfg.get('DIAMOND_REWARD',1.),plant_reward=cfg.get('PLANT_REWARD',1.),

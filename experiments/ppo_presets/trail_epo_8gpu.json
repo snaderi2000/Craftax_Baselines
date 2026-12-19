@@ -1,0 +1,41 @@
+{
+  "name": "trail_epo_8gpu",
+  "study_type": "trail_epo",
+  "parent_config": "concept_mapping/runs/wide_sru_20p2b_fading_trail/trail/gru/inference_config.json",
+  "parent_checkpoint": "concept_mapping/runs/wide_sru_20p2b_fading_trail/trainer/wandb/run-20261128_025832-eefdab04/files/policies/20499922944",
+  "gpus": [0, 1, 2, 3, 4, 5, 6, 7],
+  "seed": 92,
+  "budget": {"max_hours": 10, "evaluation_reserve_minutes": 55},
+  "online": {
+    "population_size": 8,
+    "gene_dim": 8,
+    "elite_count": 2,
+    "mutation_std": 0.15,
+    "generation_updates": 64,
+    "min_episodes": 16,
+    "head_width": 128,
+    "num_envs": 2048,
+    "num_steps": 64,
+    "minibatches": 8,
+    "update_epochs": 4,
+    "learning_rate": 0.00003,
+    "gamma": 0.99,
+    "gae_lambda": 0.8,
+    "clip_eps": 0.2,
+    "entropy_coef": 0.01,
+    "value_coef": 0.5,
+    "max_grad_norm": 1.0,
+    "log_every": 10,
+    "max_steps": 20000000000,
+    "checkpoints": [100000000, 500000000, 2000000000, 5000000000, 10000000000, 15000000000, 20000000000]
+  },
+  "evaluation": {
+    "development_seed": 61429381,
+    "development_worlds": 512,
+    "final_seed": 80941117,
+    "final_worlds": 2048,
+    "batch_size": 64,
+    "max_steps": 10000,
+    "early_checkpoint": 500000000
+  }
+}

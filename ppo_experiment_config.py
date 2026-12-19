@@ -51,6 +51,10 @@ class PPO:
     anneal_lr:bool=True
     optimistic_resets:bool=True
     optimistic_reset_ratio:int=16
+    aux_task:str='none'
+    aux_horizon:int=1
+    aux_coef:float=0.
+    aux_batch:int=256
     map_view_size:int=33
     map_warmstart_crop_from:int|None=None
     map_embedding_size:int=4
@@ -60,6 +64,7 @@ class PPO:
     map_board_only:bool=False
     map_board_attention:bool=False
     map_v1_attention_adapter:bool=False
+    map_v1_train_all:bool=False
     map_v1_imitation_init:str|None=None
     map_internal_crop:bool=False
     map_patch_mlp:bool=False
@@ -71,11 +76,22 @@ class PPO:
     neural_map_reset_every_step:bool=False
     recovery_bank:str|None=None
     recovery_probability:float=0.
+    action_branch_bank:str|None=None
+    action_branch_coef:float=0.
     reset_seed_bank:str|None=None
     policy_temperature:float=1.
     reset_gru_every_step:bool=False
     gru_concat_observation:bool=False
     motion_inputs:bool=False
+    network_idbd_initial_alpha:float|None=None
+    network_idbd_meta_rate:float|None=None
+    q_replay_distribution:str|None=None
+    looped_world_model:bool=False
+    q_replay_input:str|None=None
+    q_replay_mode:str|None=None
+    search_leaf_weight:float|None=None
+    search_warmup_steps:int=2_000_000
+    search_ramp_steps:int=8_000_000
     sru_gru:bool=False
     sru_failure_replay:bool=False
     sru_warmup_steps:int=0
@@ -100,6 +116,19 @@ class PPO:
     ctec_clip:float=5.
 
     def validate(self):
+        if self.search_leaf_weight is not None and (
+                not math.isfinite(self.search_leaf_weight) or self.search_leaf_weight < 0
+                or type(self.search_warmup_steps) is not int or self.search_warmup_steps < 0
+                or type(self.search_ramp_steps) is not int or self.search_ramp_steps < 1):
+            raise ValueError('Search requires a nonnegative leaf weight and valid warmup/ramp steps')
+        if self.aux_task not in ('none', 'transition_contrast'):
+            raise ValueError('Unknown PPO study auxiliary task')
+        if not math.isfinite(self.aux_coef) or self.aux_coef < 0 or (self.aux_task=='none')!=(self.aux_coef==0):
+            raise ValueError('An active auxiliary task requires a positive, finite loss coefficient')
+        if self.aux_task=='transition_contrast' and (
+            self.aux_horizon!=1 or self.num_steps<4 or type(self.aux_batch) is not int or
+            self.aux_batch<self.num_minibatches or self.aux_batch%self.num_minibatches):
+            raise ValueError('Transition contrast needs a one-step horizon, a rollout of at least four, and a positive batch divisible by PPO minibatches')
         if type(self.neural_map_channels) is not int or not 0<=self.neural_map_channels<=64:raise ValueError('neural_map_channels must be 0..64')
         if type(self.sru_failure_replay) is not bool or (self.sru_failure_replay and
                 (not self.sru_gru or self.optimistic_resets or self.sru_map_coef)):
@@ -128,6 +157,8 @@ class PPO:
         if type(self.map_v1_attention_adapter) is not bool or (self.map_v1_attention_adapter and
                 (not self.map_board_only or self.map_board_attention)):
             raise ValueError('Frozen V1 requires its dedicated board-only attention adapter')
+        if type(self.map_v1_train_all) is not bool or (self.map_v1_train_all and not self.map_v1_attention_adapter):
+            raise ValueError('Full V1 fine-tuning requires the V1 board attention adapter')
         if not isinstance(self.map_full_terrain,bool) or (self.map_full_terrain and not self.map_global_readout):
             raise ValueError('map_full_terrain requires map_global_readout')
         if not isinstance(self.neural_map_reset_every_step,bool):raise ValueError('neural_map_reset_every_step must be boolean')
@@ -176,6 +207,10 @@ class PPO:
             raise ValueError('Configure recovery_bank together with a probability in (0,1]')
         if self.recovery_bank and not Path(self.recovery_bank).is_file():
             raise ValueError('Recovery bank missing')
+        if not math.isfinite(self.action_branch_coef) or self.action_branch_coef<0 or bool(self.action_branch_bank)!=(self.action_branch_coef>0):
+            raise ValueError('Configure an action branch bank with a positive loss coefficient')
+        if self.action_branch_bank and not Path(self.action_branch_bank).is_file():
+            raise ValueError('Action branch bank missing')
         if self.reset_seed_bank:
             data=json.loads(Path(self.reset_seed_bank).read_text())
             seeds=data['world_seeds'] if isinstance(data,dict) else data
@@ -290,6 +325,8 @@ class Experiment:
         for job in self.architectures:
             if job.name not in ARCHITECTURES:raise ValueError(f'Unknown architecture {job.name}')
             count=len(job.training_devices)
+            if self.ppo.aux_task!='none' and (job.name!='mlp' or count!=1):
+                raise ValueError('Transition contrast uses the single-device symbolic MLP trainer')
             if len(set(job.training_devices))!=count:raise ValueError('Training GPU IDs must be unique')
             if count not in (1,2,4):raise ValueError('Data-parallel training supports 1, 2, or 4 GPUs')
             if job.train_gpu!=job.training_devices[0]:raise ValueError('train_gpu must match the first train_gpus entry')
@@ -309,6 +346,29 @@ class Experiment:
             devices.extend(dict.fromkeys((*job.training_devices,job.evaluation_gpu)))
         if len(set(devices))!=len(devices):raise ValueError('Assign distinct GPUs to training and evaluation jobs')
         self.rewards.validate();self.ppo.validate();self.budget.validate(self.batch_steps)
+        if self.ppo.looped_world_model and (
+                any(j.name!='gru' or len(j.training_devices)!=1 for j in self.architectures)
+                or self.ppo.sru_gru or self.ppo.q_replay_mode or self.ppo.ctec_coef
+                or self.ppo.world_view or self.ppo.search_leaf_weight is not None):
+            raise ValueError('Looped world model requires a flat single-device GRU with standard PPO')
+        if self.ppo.q_replay_distribution is not None and (
+                self.ppo.q_replay_distribution != 'c51' or self.ppo.q_replay_input != 'raw'):
+            raise ValueError('C51 requires raw-observation Q replay')
+        if self.ppo.q_replay_input is not None and (
+                self.ppo.q_replay_input != 'raw' or self.ppo.q_replay_mode is None):
+            raise ValueError('Raw observation input requires Q replay')
+        if self.ppo.q_replay_mode is not None and (
+                self.ppo.q_replay_mode not in ('control','guided') or not self.ppo.gru_concat_observation
+                or self.ppo.sru_gru or self.ppo.ctec_coef or self.ppo.search_leaf_weight is not None
+                or self.ppo.num_steps <= 8 or 4096 % self.ppo.num_envs
+                or any(j.name!='gru' or len(j.training_devices)!=1 for j in self.architectures)):
+            raise ValueError('Q replay requires a single-GPU observation-concat GRU and compatible sequence dimensions')
+        if self.ppo.search_leaf_weight is not None and (
+                self.ppo.optimistic_resets or self.ppo.sru_failure_replay or self.ppo.sru_map_coef
+                or any(j.name != 'gru' or len(j.training_devices) != 1 for j in self.architectures)
+                or self.rewards.diamond_reward != 1. or self.rewards.plant_reward != 1.
+                or self.rewards.all22_terminal_bonus is not None):
+            raise ValueError('One-step search currently supports a single-GPU flat GRU with standard resets and death-cost shaping')
         old_crop=self.ppo.map_warmstart_crop_from
         if old_crop is not None and not (
             type(old_crop) is int and 9<=old_crop<self.ppo.map_view_size and old_crop%2==1
@@ -338,6 +398,13 @@ class Experiment:
             raise ValueError('Local-policy transfer needs a source checkpoint and a fresh world-view study')
         if self.ppo.motion_inputs and any(j.name!='gru' for j in self.architectures):
             raise ValueError('motion_inputs currently requires the flat symbolic GRU model')
+        if self.ppo.network_idbd_initial_alpha is not None and (self.ppo.network_idbd_meta_rate is None
+                or not math.isfinite(self.ppo.network_idbd_initial_alpha) or self.ppo.network_idbd_initial_alpha <= 0
+                or self.ppo.anneal_lr):
+            raise ValueError("Sutton IDBD needs a positive initial alpha, a meta-rate and no external annealing")
+        if self.ppo.network_idbd_meta_rate is not None and (not 0 < self.ppo.network_idbd_meta_rate <= 1
+                or self.ppo.sru_gru or any(j.name != "gru" or len(j.training_devices) != 1 for j in self.architectures)):
+            raise ValueError("Network IDBD requires a plain single-device GRU and a positive meta-rate up to one")
         if self.ppo.sru_gru and not (self.ppo.motion_inputs and self.ppo.gru_concat_observation
                 and (self.resume_from or self.resume_after) and not self.ppo.world_view
                 and not self.ppo.reset_gru_every_step):
@@ -349,6 +416,8 @@ class Experiment:
                 raise ValueError('resume_after must name a source architecture directory containing progress.json')
         if self.ppo.recovery_bank and any(j.name!='map_mlp' for j in self.architectures):
             raise ValueError('Recovery starts require the map-MLP state format')
+        if self.ppo.action_branch_bank and (not self.resume_from or any(j.name!='map_mlp' or len(j.training_devices)!=1 for j in self.architectures)):
+            raise ValueError('Branch preference fine-tuning requires a single-device map-MLP continuation')
         if self.ppo.reset_seed_bank and any(j.name not in ('mlp','spatial','map_mlp') for j in self.architectures):
             raise ValueError('Fixed-world training currently supports feedforward MLP/CNN')
         if self.resume_reset_optimizer and (not self.resume_from or any(j.name not in ('mlp','spatial','map_mlp') for j in self.architectures)):
@@ -371,6 +440,7 @@ class Experiment:
     def fingerprint(self):
         data=self.to_dict()
         if self.ppo.recovery_bank:data['recovery_bank_sha256']=hashlib.sha256(Path(self.ppo.recovery_bank).read_bytes()).hexdigest()
+        if self.ppo.action_branch_bank:data['action_branch_sha256']=hashlib.sha256(Path(self.ppo.action_branch_bank).read_bytes()).hexdigest()
         if self.ppo.reset_seed_bank:data['reset_seed_bank_sha256']=hashlib.sha256(Path(self.ppo.reset_seed_bank).read_bytes()).hexdigest()
         if self.evaluation.world_seeds_file:data['evaluation_world_seeds_sha256']=hashlib.sha256(Path(self.evaluation.world_seeds_file).read_bytes()).hexdigest()
         return hashlib.sha256(json.dumps(data,sort_keys=True,separators=(',',':')).encode()).hexdigest()
@@ -384,16 +454,19 @@ class Experiment:
         command=[python,'-u',str(Path(root)/('ppo_rnn_og.py' if recurrent else 'ppo.py')),
             '--env_name','Craftax-Classic-Symbolic-v1','--total_timesteps',str(self.budget.max_steps),'--seed',str(self.seed)]
         for key,value in asdict(p).items():
-            if key in ('map_global_readout','map_full_terrain','map_single_readout','map_board_only','map_board_attention','map_v1_attention_adapter','map_internal_crop','map_patch_mlp','map_spatial_regions','map_fine_shortcut'):
+            if key in ('map_global_readout','map_full_terrain','map_single_readout','map_board_only','map_board_attention','map_v1_attention_adapter','map_v1_train_all','map_internal_crop','map_patch_mlp','map_spatial_regions','map_fine_shortcut'):
                 if value:command.append('--'+key)
                 continue
             if key.startswith('recovery_') and not p.recovery_bank:continue
+            if key.startswith('aux_') and p.aux_task=='none':continue
+            if key.startswith('action_branch_') and not p.action_branch_bank:continue
             if key.startswith('neural_map_') and not p.neural_map_channels:continue
             if key=='neural_map_reset_every_step':
                 command.append('--neural_map_reset_every_step' if value else '--no-neural_map_reset_every_step');continue
             if key=='map_survival_features' and value=='none':continue
             if key.startswith('ctec_') and not p.ctec_coef:continue
-            if key in ('sru_gru','sru_failure_replay'):
+            if key.startswith('search_') and p.search_leaf_weight is None:continue
+            if key in ('sru_gru','sru_failure_replay','looped_world_model'):
                 if value:command.append('--'+key)
                 continue
             if key.startswith('sru_') and not p.sru_gru:continue
@@ -432,6 +505,7 @@ class Experiment:
             environment='Craftax-Classic-Symbolic-v1',max_episode_steps=10000,
             symbolic_encoder=encoder,explicit_odometry=p.motion_inputs or encoder in ('spatial_map','map_mlp'),
             map_memory=('Full simulator terrain plus observed terrain memory' if p.map_full_terrain else
+                'fixed observed board with jointly trained terrain embedding, attention and V1 decision layers' if p.map_v1_train_all else
                 'fixed observed board with trainable attention and frozen V1 decision layers' if p.map_v1_attention_adapter else
                 'fixed observed world board with player-conditioned attention' if p.map_board_attention else
                 'fixed observed world board with dated terrain, visible entities, and player attributes' if p.map_board_only else

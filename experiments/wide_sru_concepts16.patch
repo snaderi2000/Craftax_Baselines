@@ -1,0 +1,690 @@
+--- /dev/null
++++ b/concept_rules.py
+@@ -0,0 +1,141 @@
++"""Deterministic learned Boolean rules and a capacity-matched concept control for PPO."""
++import jax
++import jax.numpy as jnp
++from flax import linen as nn
++import numpy as np
++import optax
++
++NUM_CONCEPTS = 16
++NUM_RULES = 8
++NUM_LITERALS = 3
++LOCAL_HEIGHT, LOCAL_WIDTH, LOCAL_CHANNELS = 7, 9, 21
++RAW_SIZE = 1345
++GRID_SIZE = LOCAL_HEIGHT * LOCAL_WIDTH * LOCAL_CHANNELS
++NUM_CHANGE_TARGETS = LOCAL_CHANNELS + RAW_SIZE - GRID_SIZE
++
++
++def _straight_through(hard, soft):
++    """Exactly hard in rollouts and replay; backpropagate through the soft choice."""
++    return jax.lax.stop_gradient(hard) + (soft - jax.lax.stop_gradient(soft))
++
++
++def _choice(logits):
++    probabilities = jax.nn.softmax(logits, axis=-1)
++    hard = jax.nn.one_hot(jnp.argmax(logits, axis=-1), logits.shape[-1])
++    return _straight_through(hard, probabilities)
++
++
++def _initial_literal_scores(key, shape, dtype=jnp.float32):
++    # Begin with two distinct random bits (either sign) and one unused premise.
++    # All literal scores, including the unused choice, remain trainable.
++    n_rules, _, options = shape
++    n_bits = (options - 1) // 2
++    k1, k2, k3 = jax.random.split(key, 3)
++    bits = jnp.argsort(jax.random.uniform(k1, (n_rules, n_bits)), axis=-1)[:, :2]
++    signs = jax.random.bernoulli(k2, .5, bits.shape)
++    ids = jnp.concatenate((bits + n_bits * signs, jnp.full((n_rules, 1), 2*n_bits)), axis=-1)
++    return .01 * jax.random.normal(k3, shape, dtype) + .08 * jax.nn.one_hot(ids, options, dtype=dtype)
++
++
++class Conjunctions(nn.Module):
++    """One global trainable rulebook. Each slot chooses a bit, its negation, or TRUE."""
++    @nn.compact
++    def __call__(self, bits):
++        literals = jnp.concatenate((bits, 1. - bits, jnp.ones_like(bits[..., :1])), axis=-1)
++        scores = self.param('literal_scores', _initial_literal_scores,
++                            (NUM_RULES, NUM_LITERALS, literals.shape[-1]))
++        chosen = jnp.einsum('...n,rkn->...rk', literals, _choice(scores))
++        return jnp.prod(chosen, axis=-1)
++
++
++class ConceptAdapter(nn.Module):
++    mode: str
++    action_dim: int = 17
++
++    @nn.compact
++    def __call__(self, features, *, ablation='none'):
++        if self.mode not in ('rules', 'dense'):
++            raise ValueError(f'Unknown concept head: {self.mode}')
++        if ablation not in ('none', 'derived_off', 'residual_off'):
++            raise ValueError(f'Unknown concept intervention: {ablation}')
++        source = jax.lax.stop_gradient(features)
++        source = nn.LayerNorm(use_bias=False, use_scale=False)(source)
++        scores = nn.Dense(NUM_CONCEPTS, name='concept_encoder')(source)
++        bits = _straight_through((scores >= 0).astype(scores.dtype), jax.nn.sigmoid(scores))
++        if self.mode == 'rules':
++            fired = Conjunctions(name='premises')(bits)
++
++            # Start with a one-to-one write assignment. A learned destination lets
++            # several fired clauses subsequently derive the same bit (logical OR).
++            def init_writes(key, shape):
++                return .08 * jnp.eye(NUM_RULES) + .01 * jax.random.normal(key, shape)
++            writes = self.param('write_scores', init_writes, (NUM_RULES, NUM_RULES))
++            written = fired[..., :, None] * _choice(writes)
++            derived = 1. - jnp.prod(1. - written, axis=-2)
++            if ablation == 'derived_off':
++                derived = jnp.zeros_like(derived)
++            readout = Conjunctions(name='decisions')(jnp.concatenate((bits, derived), axis=-1))
++            fires = readout
++        else:
++            # 2,033 parameters vs 2,032 for the two rule banks and their writes.
++            hidden = nn.relu(nn.Dense(81, name='control_hidden')(bits))
++            readout = nn.Dense(NUM_RULES, name='control_readout')(hidden)
++            derived = jnp.zeros_like(readout)
++            fires = jnp.zeros_like(readout)
++
++        actor = nn.Dense(self.action_dim, use_bias=False, kernel_init=nn.initializers.zeros,
++                         name='action_votes')(readout)
++        value = nn.Dense(1, use_bias=False, kernel_init=nn.initializers.zeros,
++                         name='value_votes')(readout)[..., 0]
++        if ablation == 'residual_off':
++            actor, value = jnp.zeros_like(actor), jnp.zeros_like(value)
++        return actor, value, bits, derived, fires
++
++
++class ConceptPredictor(nn.Module):
++    """Used during learning; only the 16 bits and the factual action reach this decoder."""
++    action_dim: int = 17
++
++    @nn.compact
++    def __call__(self, bits, actions):
++        inputs = jnp.concatenate((bits, jax.nn.one_hot(actions, self.action_dim)), axis=-1)
++        h = nn.relu(nn.Dense(64, name='hidden')(inputs))
++        return nn.Dense(NUM_CHANGE_TARGETS, name='change_logits')(h)
++
++
++def change_targets(obs, next_obs):
++    """Per-channel local change and per-coordinate changes of observed player features.
++
++    Grounding uses only the ordinary 1,345 inputs. Trail/odometry and simulator
++    labels never enter the target. Pixel shifts from movement count as changes.
++    """
++    if obs.shape[-1] < RAW_SIZE or next_obs.shape != obs.shape:
++        raise ValueError('Incompatible symbolic observations for concept change targets')
++    different = obs[..., :RAW_SIZE] != next_obs[..., :RAW_SIZE]
++    local = different[..., :GRID_SIZE].reshape((*different.shape[:-1], LOCAL_HEIGHT*LOCAL_WIDTH, LOCAL_CHANNELS))
++    return jnp.concatenate((jnp.any(local, axis=-2), different[..., GRID_SIZE:]), axis=-1).astype(jnp.float32)
++
++
++def prediction_loss(logits, targets, valid):
++    """Threefold weight for changed observables; ignore episode-boundary transitions."""
++    valid = jnp.asarray(valid, logits.dtype)[..., None]
++    weights = valid * (1. + 2.*targets)
++    errors = optax.sigmoid_binary_cross_entropy(logits, targets)
++    return (weights*errors).sum() / jnp.maximum(weights.sum(), 1.)
++
++
++def export_rulebook(params):
++    """Read the exact hard clauses and their actor/critic votes from adapter parameters."""
++    def conditions(scores, names):
++        names = names + ['NOT '+n for n in names] + ['TRUE']
++        return [[names[col] for col in rule] for rule in np.asarray(scores).argmax(-1)]
++    concepts = [f'C{i}' for i in range(NUM_CONCEPTS)]
++    derived = [f'D{i}' for i in range(NUM_RULES)]
++    premises = conditions(params['premises']['literal_scores'], concepts)
++    targets = np.asarray(params['write_scores']).argmax(-1)
++    decisions = conditions(params['decisions']['literal_scores'], concepts + derived)
++    actor = np.asarray(params['action_votes']['kernel'])
++    value = np.asarray(params['value_votes']['kernel'])[:, 0]
++    return dict(premises=[dict(when=rule, write=derived[dest]) for rule, dest in zip(premises, targets)],
++                decisions=[dict(when=rule, action_votes=a.tolist(), value_vote=float(v))
++                           for rule, a, v in zip(decisions, actor, value)])
+--- /dev/null
++++ b/test_concept_rules.py
+@@ -0,0 +1,85 @@
++import unittest
++
++from flax.core import unfreeze
++import jax
++import jax.numpy as jnp
++import numpy as np
++
++from concept_rules import (ConceptAdapter, ConceptPredictor, GRID_SIZE, NUM_CHANGE_TARGETS,
++                           change_targets, export_rulebook, prediction_loss)
++
++
++class ConceptRulesTests(unittest.TestCase):
++    def setUp(self):
++        self.key = jax.random.PRNGKey(18)
++        self.features = jax.random.normal(self.key, (3, 5, 2048))
++
++    def test_parent_identity_replay_and_parameter_matching(self):
++        counts = []
++        for mode in ('rules', 'dense'):
++            model = ConceptAdapter(mode)
++            variables = model.init(self.key, self.features)
++            out = model.apply(variables, self.features)
++            counts.append(sum(x.size for x in jax.tree_util.tree_leaves(variables)))
++            for tensor in out[:2]:
++                np.testing.assert_array_equal(tensor, jnp.zeros_like(tensor))
++            for tensor in out[2:]:
++                self.assertTrue(np.all(np.isin(tensor, (0., 1.))))
++            replay = jax.jit(model.apply)(variables, self.features.reshape((15,2048)))
++            for a,b in zip(out, replay):
++                np.testing.assert_array_equal(a, b.reshape(a.shape))
++        self.assertEqual(counts[1]-counts[0], 1)
++
++    def test_exported_rules_reproduce_logits_value_and_interventions(self):
++        model = ConceptAdapter('rules')
++        params = unfreeze(model.init(self.key, self.features)['params'])
++        params['action_votes']['kernel'] = jax.random.normal(self.key, (8, 17))
++        params['value_votes']['kernel'] = jnp.arange(8.)[:, None]
++        rules = export_rulebook(params)
++        for mode in ('none', 'derived_off', 'residual_off'):
++            logits, value, bits, derived, fires = model.apply({'params':params}, self.features, ablation=mode)
++            def active(terms, facts):
++                def truth(term):
++                    return not facts[term[4:]] if term.startswith('NOT ') else facts[term]
++                return all(truth(t) for t in terms)
++            for j in np.ndindex(bits.shape[:-1]):
++                facts = {'TRUE': True, **{f'C{i}':bool(b) for i,b in enumerate(bits[j])},
++                         **{f'D{i}':False for i in range(8)}}
++                for rule in rules['premises']:
++                    if active(rule['when'], facts) and mode != 'derived_off':
++                        facts[rule['write']] = True
++                np.testing.assert_array_equal(derived[j], [facts[f'D{i}'] for i in range(8)])
++                on = [active(rule['when'], facts) for rule in rules['decisions']]
++                np.testing.assert_array_equal(fires[j], on)
++                scale = int(mode != 'residual_off')
++                np.testing.assert_allclose(logits[j], scale * (np.array(on) @ params['action_votes']['kernel']), atol=1e-6)
++                np.testing.assert_allclose(value[j], scale * (np.array(on) @ params['value_votes']['kernel'])[0], atol=1e-6)
++
++    def test_learning_signal_and_frozen_parent_features(self):
++        model = ConceptAdapter('rules')
++        params = unfreeze(model.init(self.key,self.features)['params'])
++        params['action_votes']['kernel'] = jax.random.normal(self.key, (8,17))
++        actions = jnp.zeros((3,5),jnp.int32)
++        decoder = ConceptPredictor()
++        decoder_params = decoder.init(self.key, jnp.zeros((3,5,16)), actions)
++        def loss(p,x):
++            logits, _, bits, _, _ = model.apply({'params':p}, x)
++            prediction = decoder.apply(decoder_params, bits, actions)
++            return prediction_loss(prediction, jnp.ones_like(prediction), jnp.ones(actions.shape)) + logits[...,0].mean()
++        dp,dx = jax.grad(loss, (0,1))(params,self.features)
++        for x in (dp['concept_encoder']['kernel'], dp['premises']['literal_scores'],
++                  dp['decisions']['literal_scores'], dp['write_scores']):
++            self.assertTrue(np.isfinite(x).all())
++            self.assertGreater(float(jnp.linalg.norm(x)), 0.)
++        np.testing.assert_array_equal(dx,jnp.zeros_like(dx))
++
++    def test_observation_effects_and_reset_mask(self):
++        a = jnp.zeros((2,1427)); b = a.at[0,3].set(1).at[0,GRID_SIZE+2].set(.75).at[0,-1].set(1)
++        b = b.at[1,42].set(1)
++        y = change_targets(a,b)
++        self.assertEqual(y.shape, (2,NUM_CHANGE_TARGETS))
++        np.testing.assert_array_equal(np.flatnonzero(y[0]),[3,23])
++        p = jnp.zeros_like(y)
++        expected = prediction_loss(p[:1],y[:1],jnp.ones(1))
++        np.testing.assert_allclose(prediction_loss(p.at[1].set(1000),y,jnp.array([1,0])),expected)
++        np.testing.assert_allclose(prediction_loss(p,y,jnp.zeros(2)),0.)
+--- a/ppo_experiment_config.py
++++ b/ppo_experiment_config.py
+@@ -81,6 +81,7 @@
+     sru_packed:bool=False
+     sru_actor_plant_bit:str|None=None
+     sru_fading_trail:str|None=None
++    sru_concept_mode:str|None=None
+     sru_residual_actor_critic:bool=False
+     sru_failure_replay:bool=False
+     sru_warmup_steps:int=0
+@@ -140,6 +141,11 @@
+         if not isinstance(self.reset_gru_every_step,bool):raise ValueError('reset_gru_every_step must be boolean')
+         if not isinstance(self.gru_concat_observation,bool):raise ValueError('gru_concat_observation must be boolean')
+         if not isinstance(self.motion_inputs,bool):raise ValueError('motion_inputs must be boolean')
++        if self.sru_concept_mode is not None and (
++                self.sru_concept_mode not in ('rules', 'dense') or self.sru_fading_trail != 'trail'
++                or not self.sru_packed or self.sru_map_coef or self.sru_identity_coef
++                or self.sru_failure_replay or self.sru_warmup_steps):
++            raise ValueError('Concept study requires the frozen packed trail SRU and rules or dense mode')
+         if self.sru_fading_trail is not None and (
+                 self.sru_fading_trail not in ('trail', 'control') or not self.sru_packed
+                 or not self.motion_inputs or self.world_view or self.sru_actor_plant_bit):
+@@ -354,6 +360,8 @@
+             raise ValueError('Local-policy transfer needs a source checkpoint and a fresh world-view study')
+         if self.ppo.motion_inputs and any(j.name!='gru' for j in self.architectures):
+             raise ValueError('motion_inputs currently requires the flat symbolic GRU model')
++        if self.ppo.sru_concept_mode and not self.resume_from:
++            raise ValueError('Concept training requires an explicit trail checkpoint')
+         if self.ppo.sru_gru and not (self.ppo.motion_inputs and self.ppo.gru_concat_observation
+                 and (self.resume_from or self.resume_after or self.ppo.sru_residual_actor_critic) and not self.ppo.world_view
+                 and not self.ppo.reset_gru_every_step):
+--- a/ppo_rnn_og.py
++++ b/ppo_rnn_og.py
+@@ -103,7 +103,7 @@
+     config: Dict
+ 
+     @nn.compact
+-    def __call__(self, hidden, x, *, return_memory=False):
++    def __call__(self, hidden, x, *, return_memory=False, return_parent=False):
+         if self.config.get('NEURAL_MAP_CHANNELS', 0):
+             if return_memory:
+                 raise ValueError('Recurrent sequence readout requires the standard GRU/SRU.')
+@@ -187,7 +187,23 @@
+                 actor_features = actor_features + plant_bit * plant_weights
+             logits = ResidualDecisionHead(width, self.action_dim, .01, name='actor_head')(actor_features)
+             value = ResidualDecisionHead(width, 1, 1., name='critic_head')(features)
+-            outputs = hidden, distrax.Categorical(logits=logits), value[..., 0]
++            value = value[..., 0]
++            mode = self.config.get('SRU_CONCEPT_MODE')
++            if mode:
++                from concept_rules import ConceptAdapter, ConceptPredictor
++                # The parent is immutable. Cache its factual hidden-state readout once per game step.
++                parent = (features, logits, value)
++                delta, dv, bits, _, _ = ConceptAdapter(mode, self.action_dim, name='concept_adapter')(
++                    features, ablation=self.config.get('SRU_CONCEPT_ABLATION', 'none'))
++                if self.is_initializing():
++                    ConceptPredictor(self.action_dim, name='concept_predictor')(
++                        bits, jnp.zeros(bits.shape[:-1], dtype=jnp.int32))
++                logits, value = logits + delta, value + dv
++            outputs = hidden, distrax.Categorical(logits=logits), value
++            if return_parent:
++                if not mode:
++                    raise ValueError('Parent feature cache is available only for the concept adapter')
++                return (*outputs, parent)
+             return (*outputs, memory_sequence) if return_memory else outputs
+         if self.config.get('GRU_CONCAT_OBSERVATION', False):
+             embedding = jnp.concatenate((observation_embedding, embedding), axis=-1)
+@@ -240,11 +256,8 @@
+     info: jnp.ndarray
+ 
+ 
+-def recurrent_ppo_loss(params, network, init_hstate, traj_batch, gae, targets, config, decoder=None):
+-    """PPO loss over a GLOBAL recurrent minibatch, including normalization."""
+-    outputs = network.apply(params, init_hstate, (traj_batch.obs, traj_batch.done),
+-                            **({'return_memory': True} if decoder is not None else {}))
+-    _, pi, value = outputs[:3]
++def ppo_terms(pi, value, traj_batch, gae, targets, config):
++    """Compute the on-policy objective using the original global minibatch normalization."""
+     log_prob = pi.log_prob(traj_batch.action)
+     value_pred_clipped = traj_batch.value + (value-traj_batch.value).clip(
+         -config['CLIP_EPS'], config['CLIP_EPS'])
+@@ -259,10 +272,57 @@
+     loss_actor = loss_actor.mean()
+     entropy = pi.entropy().mean()
+     total_loss = loss_actor+config['VF_COEF']*value_loss-config['ENT_COEF']*entropy
++    return total_loss, (value_loss, loss_actor, entropy)
++
++
++CONCEPT_MODULES = ('concept_adapter', 'concept_predictor')
++
++
++class ConceptTrainState(TrainState):
++    """Store a full inference checkpoint; only new leaves enter Adam or its update tree."""
++
++    @classmethod
++    def create(cls, *, apply_fn, params, tx, **kwargs):
++        trainable = {name: params['params'][name] for name in CONCEPT_MODULES}
++        return cls(step=jnp.asarray(0), apply_fn=apply_fn, params=params, tx=tx,
++                   opt_state=tx.init(trainable), **kwargs)
++
++    def trainable(self):
++        return {name: self.params['params'][name] for name in CONCEPT_MODULES}
++
++    def apply_gradients(self, *, grads, **kwargs):
++        weights = self.trainable()
++        updates, opt_state = self.tx.update(grads, self.opt_state, weights)
++        weights = optax.apply_updates(weights, updates)
++        params = dict(self.params, params=dict(self.params['params'], **weights))
++        return self.replace(step=self.step+1, params=params, opt_state=opt_state, **kwargs)
++
++
++def concept_ppo_loss(weights, traj_batch, advantages, targets, config):
++    from concept_rules import ConceptAdapter, ConceptPredictor, prediction_loss
++    cache = traj_batch.info['concept_cache']
++    features, parent_logits, parent_value, labels, valid = cache
++    adapter = ConceptAdapter(config['SRU_CONCEPT_MODE'], parent_logits.shape[-1])
++    delta, dv, bits, derived, fires = adapter.apply({'params': weights['concept_adapter']}, features)
++    pi = distrax.Categorical(logits=parent_logits + delta)
++    total, metrics = ppo_terms(pi, parent_value + dv, traj_batch, advantages, targets, config)
++    predictor = ConceptPredictor(parent_logits.shape[-1])
++    predicted = predictor.apply({'params': weights['concept_predictor']}, bits, traj_batch.action)
++    auxiliary = prediction_loss(predicted, labels, valid)
++    # Summarize each bit separately before averaging so constant/dead bits are detectable.
++    hit = bits.mean(axis=(0, 1))
++    return total + .1 * auxiliary, (*metrics, auxiliary, hit.mean(), jnp.sqrt(jnp.mean(delta**2)),
++                                     ((hit > .01) & (hit < .99)).sum(), derived.mean(), fires.mean())
++
++
++def recurrent_ppo_loss(params, network, init_hstate, traj_batch, gae, targets, config, decoder=None):
++    outputs = network.apply(params, init_hstate, (traj_batch.obs, traj_batch.done),
++                            **({'return_memory': True} if decoder is not None else {}))
++    _, pi, value = outputs[:3]
++    total_loss, metrics = ppo_terms(pi, value, traj_batch, gae, targets, config)
+     if config.get('SRU_GRU') and config.get('SRU_IDENTITY_COEF', 0.):
+         from models.sru_gru import gate_penalty
+         total_loss += config['SRU_IDENTITY_COEF'] * gate_penalty(params)
+-    metrics = (value_loss, loss_actor, entropy)
+     if decoder is not None:
+         from models.sru_map_reconstruction import STRIDE, reconstruction_loss
+         loss, recall = reconstruction_loss(decoder, outputs[3][::STRIDE], traj_batch.info['map_queries'][::STRIDE])
+@@ -363,7 +423,17 @@
+                 or not 0 < config['SRU_LR_FINAL_FRACTION'] <= 1):
+             raise ValueError('SRU learning-rate schedule requires aligned start/end steps, a positive floor, and fixed base rates')
+ 
++    use_concepts = bool(config.get('SRU_CONCEPT_MODE'))
++    if use_concepts and (not (use_sru and config.get('SRU_PACKED') and config.get('SRU_FADING_TRAIL') == 'trail'
++                              and config.get('SRU_RESIDUAL_ACTOR_CRITIC') and config.get('RESUME_FROM'))
++                         or use_map or use_replay or config.get('CTEC_COEF') or use_sru_schedule
++                         or config.get('ANNEAL_LR') or config.get('SRU_IDENTITY_COEF')
++                         or config.get('SRU_CONCEPT_ABLATION', 'none') != 'none'):
++        raise ValueError('Concept PPO requires a trained fading-trail packed SRU and fixed LR')
+     def optimizer():
++        if use_concepts:
++            return optax.chain(optax.clip_by_global_norm(config['MAX_GRAD_NORM']),
++                               optax.adam(config['LR'], eps=1e-5))
+         lr = linear_schedule if config['ANNEAL_LR'] else config['LR']
+         if use_sru:
+             from models.sru_gru import make_optimizer
+@@ -380,7 +450,9 @@
+                            optax.adam(lr, eps=1e-5))
+ 
+     use_ctec=config.get('CTEC_COEF',0.)>0
+-    if use_ctec:
++    if use_concepts:
++        state_class = ConceptTrainState
++    elif use_ctec:
+         from ctec import ExplorationTrainState, initialize, update_curiosity
+         state_class=ExplorationTrainState
+     elif use_replay:
+@@ -403,7 +475,7 @@
+     if config.get('RESUME_FROM'):
+         if config.get('MEMORY_TYPE','gru')!='gru':raise ValueError('Recurrent resume currently supports GRU')
+         restore_net=ActorCriticRNN(env.action_space(env_params).n,config=config)
+-        restore_params=restore_net.init(jax.random.PRNGKey(0),
++        restore_params=restore_net.init(jax.random.PRNGKey(config["SEED"] if use_concepts else 0),
+             initialize_recurrent_carry(1,config),
+             (jnp.zeros((1,1,*env.observation_space(env_params).shape)),jnp.zeros((1,1),bool)))
+         template=state_class.create(apply_fn=restore_net.apply,params=restore_params,tx=optimizer(),
+@@ -418,7 +490,19 @@
+             from models.sru_gru import has_spatial_gate, transplant_gru
+             payload = checkpointer.restore(checkpoint_path)
+             source = payload['params']
+-            if not has_spatial_gate(source):
++            if use_concepts and 'concept_adapter' not in source['params']:
++                new = {name: restore_params['params'][name] for name in CONCEPT_MODULES}
++                expected = {k: v for k, v in restore_params['params'].items() if k not in new}
++                # Compare leaf keys and shapes, guarding against silently starting from a different trunk.
++                from flax.traverse_util import flatten_dict
++                expected, actual = flatten_dict(expected), flatten_dict(source['params'])
++                if expected.keys() != actual.keys() or any(
++                        np.shape(actual[k]) != np.shape(v) for k, v in expected.items()):
++                    raise ValueError('Source checkpoint does not match the trained fading-trail parent')
++                params = dict(source, params=dict(source['params'], **new))
++                restored_train_state = template.replace(params=params)
++                print('Froze parent weights; started fresh Adam for concept adapter and predictor.', flush=True)
++            elif not has_spatial_gate(source):
+                 restored_train_state = template.replace(params=transplant_gru(restore_params, source))
+                 print(f'Transferred pretrained GRU weights at {config["START_TIMESTEPS"]:,}; '
+                       'initialized the SRU gate to identity and restarted Adam.', flush=True)
+@@ -514,7 +598,10 @@
+ 
+                 # SELECT ACTION
+                 ac_in = (last_obs[np.newaxis, :], last_done[np.newaxis, :])
+-                hstate, pi, value = network.apply(train_state.params, hstate, ac_in)
++                if use_concepts:
++                    hstate, pi, value, parent = network.apply(train_state.params, hstate, ac_in, return_parent=True)
++                else:
++                    hstate, pi, value = network.apply(train_state.params, hstate, ac_in)
+                 action = pi.sample(seed=_rng)
+                 log_prob = pi.log_prob(action)
+                 value, action, log_prob = (
+@@ -532,9 +619,15 @@
+                     (obsv, env_state, reward, done, info), 0, config)
+                 if use_map:
+                     info = dict(info, map_queries=shard_batch(map_queries, 0, config))
+-                transition = Transition(
+-                    last_done, action, value, reward, log_prob, last_obs, info
+-                )
++                if use_concepts:
++                    from concept_rules import change_targets
++                    # The returned observation is a reset observation on terminal lanes.
++                    # Explicit successors include the final valid transition of each rollout.
++                    labels = change_targets(last_obs, obsv)
++                    info = dict(info, concept_cache=(*[x[0] for x in parent], labels, ~done))
++                # A frozen recurrent trunk can be replayed exactly from its cached outputs.
++                replay_obs = last_obs[..., :1] if use_concepts else last_obs
++                transition = Transition(last_done, action, value, reward, log_prob, replay_obs, info)
+                 runner_state = (
+                     train_state,
+                     env_state,
+@@ -614,14 +707,17 @@
+                             jax.tree_util.tree_map(lambda a:a[0],init_hstate),
+                             traj_batch, advantages, targets, config, decoder)
+ 
+-                    if use_map:
++                    if use_concepts:
++                        total_loss, grads = jax.value_and_grad(concept_ppo_loss, has_aux=True)(
++                            train_state.trainable(), traj_batch, advantages, targets, config)
++                    elif use_map:
+                         grad_fn = jax.value_and_grad(_loss_fn, argnums=(0, 1), has_aux=True)
+                         total_loss, (grads, decoder_grads) = grad_fn(train_state.params, train_state.decoder.params)
+                         decoder = train_state.decoder.apply_gradients(grads=replicate(decoder_grads, config))
+                         train_state = train_state.replace(decoder=decoder)
+                     else:
+                         total_loss, grads = jax.value_and_grad(_loss_fn, has_aux=True)(train_state.params)
+-                    if use_sru:
++                    if use_sru and not use_concepts:
+                         from models.sru_gru import mask_warmup_gradients
+                         grads = mask_warmup_gradients(grads, train_state.step, config)
+                     # This constraint makes the complete global gradient
+@@ -695,7 +791,7 @@
+             metric = jax.tree.map(
+                 lambda x: (x * traj_batch.info["returned_episode"]).sum()
+                 / traj_batch.info["returned_episode"].sum(),
+-                {k:v for k,v in traj_batch.info.items() if k != 'map_queries'},
++                {k:v for k,v in traj_batch.info.items() if k not in ('map_queries', 'concept_cache')},
+             )
+             if use_replay:
+                 ended = traj_batch.info['returned_episode']
+@@ -713,7 +809,11 @@
+                 metric['training/map_recall_age100_accuracy'] = long_hits.sum() / jnp.maximum(long_count.sum(), 1)
+                 metric['training/map_recall_age100_queries'] = long_count.sum() / config['UPDATE_EPOCHS']
+             metric.update(curiosity_metrics)
+-            if use_sru:
++            if use_concepts:
++                names = ('prediction_loss', 'bit_rate', 'logit_rms', 'active_bits', 'derived_rate', 'fire_rate')
++                metric.update({'training/concept_' + n: x.mean() for n, x in zip(names, loss_info[1][3:])})
++                metric['training/sru_pretrained_frozen'] = jnp.asarray(1.)
++            elif use_sru:
+                 from models.sru_gru import gate_penalty, warmup_minibatches
+                 metric['training/sru_identity_penalty'] = gate_penalty(train_state.params)
+                 metric['training/sru_pretrained_frozen'] = (train_state.step <= warmup_minibatches(config)).astype(jnp.float32)
+@@ -982,6 +1082,7 @@
+     parser.add_argument('--sru_warmup_steps', type=int, default=0, help='Additional environment steps training only the SRU gate.')
+     parser.add_argument('--sru_gate_lr', type=float, default=3e-5)
+     parser.add_argument('--sru_fading_trail', choices=('trail', 'control'))
++    parser.add_argument('--sru_concept_mode', choices=('rules', 'dense'))
+     parser.add_argument('--sru_actor_plant_bit', choices=('true', 'zero'))
+     parser.add_argument('--sru_packed', action='store_true')
+     parser.add_argument('--sru_residual_actor_critic', action='store_true')
+--- a/run_ppo_study.py
++++ b/run_ppo_study.py
+@@ -1,10 +1,11 @@
+ """Configure once, then prepare, smoke-test, or launch a Classic PPO study."""
++import os
+ import argparse,hashlib,json,secrets,shutil,subprocess,time
+ from pathlib import Path
+ from ppo_experiment_config import Experiment
+ from run_reward_shaped_architectures import ROOT,PYTHON,write_json,inference_config,environment,summarize,checkpoint_ready
+ 
+-SOURCES=('fused_sru.py','sparse_resets.py','ppo_experiment_config.py','run_ppo_study.py','ppo.py','ppo_rnn_og.py','wrappers.py',
++SOURCES=('concept_rules.py','test_concept_rules.py','fused_sru.py','sparse_resets.py','ppo_experiment_config.py','run_ppo_study.py','ppo.py','ppo_rnn_og.py','wrappers.py',
+     'models/actor_critic.py','models/conditioned_symbolic.py','training_time_limit.py',
+     'cap_reward_shaped_runs.py','run_reward_shaped_architectures.py','evaluate_reward_shaped_ppo.py',
+     'smoke_reward_shaped_ppo.py','test_reward_shaped_spatial.py','test_rnn_death_penalty.py',
+@@ -43,7 +44,9 @@
+     (study/'README.md').write_text('\n'.join([
+         '# '+spec.name,'',
+         f'Training seed {spec.seed}; at most {spec.budget.max_hours:g} hours per model, including a {spec.budget.evaluation_reserve_minutes:g}-minute final evaluation reserve. The step ceiling is {spec.budget.max_steps:,}. Training temperature {spec.ppo.policy_temperature:g}; entropy coefficient {spec.ppo.ent_coef:g}.','',
+-        f'Initial weights: {spec.resume_from or spec.ppo.local_policy_init or spec.ppo.map_v1_imitation_init or "fresh initialization"}. Fresh optimizer: {not spec.resume_from or spec.resume_reset_optimizer}. Environment episodes/hidden state start fresh.','',
++        f'Initial weights: {spec.resume_from or spec.ppo.local_policy_init or spec.ppo.map_v1_imitation_init or "fresh initialization"}. ' +
++        ('Only the concept adapter and predictor train. On first transfer their optimizer starts fresh.' if spec.ppo.sru_concept_mode else
++         f'Fresh optimizer: {not spec.resume_from or spec.resume_reset_optimizer}.') + ' Environment episodes/hidden state start fresh.','',
+         'All settings and exact commands are in `experiment_config.json` and each model’s `experiment_metadata.json`. Costs are positive magnitudes subtracted from the base reward; diamond/plant values replace their first-achievement +1.','',
+         '| Model | Train GPUs | Evaluation GPU |','| --- | --- | ---: |',
+         *[f'| {j.name} | {", ".join(map(str,j.training_devices))} | {j.evaluation_gpu} |' for j in spec.architectures],
+@@ -79,17 +82,22 @@
+             raise ValueError('Smoke devices must match the configured number of training GPUs without duplicates')
+         return selected
+     gpu=devices_for(spec.architectures[0])[0];require_free(gpu)
+-    call_logged([PYTHON,'-m','unittest','-v','test_reward_shaped_spatial','test_rnn_death_penalty'],
+-        gpu,attempt/'reward_tests.log')
+-    call_logged([PYTHON,'-m','unittest','-v','test_training_temperature','test_evaluation_scheduling'],gpu,attempt/'temperature_tests.log')
+-    if any(job.name in ('gru','spatial_gru','spatial_map_gru','map_mlp_gru','neural_map_gru') for job in spec.architectures):
+-        call_logged([PYTHON,'-m','unittest','-v','test_gru_memory_control'],gpu,attempt/'gru_memory_tests.log')
+-    if spec.ppo.sru_fading_trail:
+-        call_logged([PYTHON,'-m','unittest','-v','test_fading_footprints'],gpu,attempt/'trail_tests.log')
+-    if spec.ppo.motion_inputs:
+-        call_logged([PYTHON,'-m','unittest','-v','test_symbolic_motion_inputs'],gpu,attempt/'motion_inputs_tests.log')
+-    if spec.ppo.sru_gru:
+-        call_logged([PYTHON,'-m','unittest','-v','test_sru_gru'],gpu,attempt/'sru_gru_tests.log')
++    concept_mode = spec.ppo.sru_concept_mode
++    if concept_mode:
++        call_logged([PYTHON, '-m', 'unittest', '-v', 'test_concept_rules', 'test_fading_footprints'],
++                    gpu, attempt/'concept_tests.log')
++    else:
++        call_logged([PYTHON,'-m','unittest','-v','test_reward_shaped_spatial','test_rnn_death_penalty'],
++            gpu,attempt/'reward_tests.log')
++        call_logged([PYTHON,'-m','unittest','-v','test_training_temperature','test_evaluation_scheduling'],gpu,attempt/'temperature_tests.log')
++        if any(job.name in ('gru','spatial_gru','spatial_map_gru','map_mlp_gru','neural_map_gru') for job in spec.architectures):
++            call_logged([PYTHON,'-m','unittest','-v','test_gru_memory_control'],gpu,attempt/'gru_memory_tests.log')
++        if spec.ppo.sru_fading_trail:
++            call_logged([PYTHON,'-m','unittest','-v','test_fading_footprints'],gpu,attempt/'trail_tests.log')
++        if spec.ppo.motion_inputs:
++            call_logged([PYTHON,'-m','unittest','-v','test_symbolic_motion_inputs'],gpu,attempt/'motion_inputs_tests.log')
++        if spec.ppo.sru_gru:
++            call_logged([PYTHON,'-m','unittest','-v','test_sru_gru'],gpu,attempt/'sru_gru_tests.log')
+     if spec.ppo.sru_failure_replay:
+         call_logged([PYTHON,'-m','unittest','-v','test_failure_seed_replay'],gpu,attempt/'failure_seed_tests.log')
+     if spec.ppo.sru_map_coef:
+@@ -128,11 +136,14 @@
+         step=(int(Path(spec.resume_from).name) if spec.resume_from else 0)+2*spec.batch_steps
+         evaluation_source = destination
+         if spec.ppo.sru_gru:
+-            joint = attempt/f'{job.name}_joint'
+-            call_logged([PYTHON,'-u',str(ROOT/'smoke_reward_shaped_ppo.py'),'--architecture',job.name,
+-                '--config-json',str(study/job.name/'inference_config.json'),'--out',str(joint),
+-                '--resume-checkpoint',str(destination/str(step)),'--sru-smoke-unfreeze'],
+-                smoke_gpus,attempt/f'{job.name}_sru_joint.log')
++            label = 'concept_resume' if concept_mode else 'sru_joint'
++            joint = attempt/f'{job.name}_{label}'
++            resume_command = [PYTHON, '-u', str(ROOT/'smoke_reward_shaped_ppo.py'), '--architecture', job.name,
++                '--config-json', str(study/job.name/'inference_config.json'), '--out', str(joint),
++                '--resume-checkpoint', str(destination/str(step))]
++            if not concept_mode:
++                resume_command.append('--sru-smoke-unfreeze')
++            call_logged(resume_command, smoke_gpus, attempt/f'{job.name}_{label}.log')
+             evaluation_source = joint
+             step += 2*spec.batch_steps
+         call_logged([PYTHON,'-u',str(ROOT/'evaluate_reward_shaped_ppo.py'),
+@@ -161,7 +172,11 @@
+         require_free(job.training_devices);require_free(job.evaluation_gpu)
+     if shutil.disk_usage(study).free<20*1024**3:raise RuntimeError('Less than 20 GiB checkpoint headroom')
+     start=time.time();deadline=start+spec.budget.max_hours*3600
++    if os.environ.get('CRAFTAX_STUDY_HARD_DEADLINE'):
++        deadline=min(deadline,float(os.environ['CRAFTAX_STUDY_HARD_DEADLINE']))
+     train_deadline=deadline-spec.budget.evaluation_reserve_minutes*60
++    if train_deadline<=start:
++        raise TimeoutError('The absolute deadline leaves no time for training before evaluation')
+     parameters={r['architecture']:r.get('trainable_parameters',r['parameters']) for r in validation['outcomes']}
+     jobs=[]
+     # Complete files and snapshots before starting any worker.
+--- a/smoke_reward_shaped_ppo.py
++++ b/smoke_reward_shaped_ppo.py
+@@ -133,6 +133,61 @@
+         np.testing.assert_allclose(new, old, rtol=1e-6, atol=1e-6)
+         maximum = max(maximum, float(np.max(np.abs(new-old))))
+     return dict(sru_transfer_observations=obs.shape[0]*obs.shape[1], sru_maximum_output_error=maximum)
++
++
++CONCEPT_GROUPS = ('concept_adapter', 'concept_predictor')
++
++
++def concept_start(cfg, source):
++    """Assemble the exact parent/adapter inputs to the two-update transfer or resume."""
++    from ppo_rnn_og import ActorCriticRNN, initialize_recurrent_carry
++    from symbolic_fading_trail import TRAIL_SIZE
++    from flax.traverse_util import flatten_dict
++
++    net = ActorCriticRNN(17, cfg)
++    width = 1364 + TRAIL_SIZE
++    obs = jax.random.normal(jax.random.PRNGKey(752), (4, 2, width))
++    reset = jnp.zeros(obs.shape[:2], bool).at[2, 1].set(True)
++    carry = initialize_recurrent_carry(2, cfg)
++    saved = source['params']['params']
++    is_resume = 'concept_adapter' in saved
++    parent = {name: subtree for name, subtree in saved.items() if name not in CONCEPT_GROUPS}
++    if is_resume:
++        initial = {name: saved[name] for name in CONCEPT_GROUPS}
++    else:
++        template = net.init(jax.random.PRNGKey(cfg['SEED']), initialize_recurrent_carry(1, cfg),
++                            (jnp.zeros((1, 1, width)), jnp.zeros((1, 1), bool)))['params']
++        initial = {name: template[name] for name in CONCEPT_GROUPS}
++
++    plain = ActorCriticRNN(17, dict(cfg, SRU_CONCEPT_MODE=None))
++    expected_h, expected_pi, expected_v = plain.apply({'params': parent}, carry, (obs, reset))
++    ablated = ActorCriticRNN(17, dict(cfg, SRU_CONCEPT_ABLATION='residual_off')) if is_resume else net
++    h, pi, value = ablated.apply({'params': dict(parent, **initial)}, carry, (obs, reset))
++    for expected, actual in ((expected_h, h), (expected_pi.logits, pi.logits), (expected_v, value)):
++        np.testing.assert_array_equal(actual, expected)
++    return flatten_dict(dict(parent, **initial)), is_resume
++
++
++def verify_concept_training(state, before, result, cfg, is_resume):
++    from flax.traverse_util import flatten_dict
++
++    after = flatten_dict(state.params['params'])
++    assert after.keys() == before.keys(), 'Unexpected parameter groups after concept updates'
++    changed = set()
++    trainable_count = 0
++    for path, value in after.items():
++        if path[0] in CONCEPT_GROUPS:
++            trainable_count += value.size
++            if not np.array_equal(np.asarray(value), np.asarray(before[path])):
++                changed.add(path[0])
++        else:
++            np.testing.assert_array_equal(value, before[path], err_msg='Frozen parent changed: ' + '/'.join(path))
++    assert changed == set(CONCEPT_GROUPS), f'Unchanged concept groups: {set(CONCEPT_GROUPS) - changed}'
++    prediction_loss = np.asarray(result['metric']['training/concept_prediction_loss'])
++    assert np.all(np.isfinite(prediction_loss)) and np.all(prediction_loss > 0)
++    return dict(concept_mode=cfg['SRU_CONCEPT_MODE'], frozen_parent_verified=True,
++                parent_equivalence_verified=True, concept_checkpoint_resumed=is_resume,
++                trainable_parameters=int(trainable_count), concept_prediction_loss=float(prediction_loss.mean()))
+ 
+ 
+ def main():
+@@ -269,6 +324,10 @@
+         if cfg.get('CTEC_COEF',0.)>0:
+             original_curiosity_updates=int(source_state['curiosity']['updates'])
+             original_curiosity_optimizer_steps=int(source_state['curiosity']['learner']['step'])
++        if cfg.get('SRU_CONCEPT_MODE'):
++            concept_before, concept_resumed = concept_start(cfg, source_state)
++            if not concept_resumed:
++                original_optimizer_steps = 0
+         if cfg.get('RESUME_RESET_OPTIMIZER'):original_optimizer_steps=0
+         cfg.update(RESUME_FROM=str(checkpoint.parent),RESUME_STEP=int(checkpoint.name),START_TIMESTEPS=int(checkpoint.name))
+         cfg['TOTAL_TIMESTEPS']=int(checkpoint.name)+2*cfg['NUM_ENVS']*cfg['NUM_STEPS']
+@@ -297,7 +356,9 @@
+     assert int(state.step)==original_optimizer_steps+expected_updates*cfg['UPDATE_EPOCHS']*cfg['NUM_MINIBATCHES'], f'Incorrect optimizer resume: {state.step}'
+     assert all(np.isfinite(np.asarray(x)).all() for x in jax.tree_util.tree_leaves(state.params))
+     assert all(np.isfinite(np.asarray(x)).all() for x in jax.tree_util.tree_leaves(state.opt_state))
+-    if cfg.get('SRU_GRU') and args.resume_checkpoint:
++    if cfg.get('SRU_CONCEPT_MODE'):
++        memory_report.update(verify_concept_training(state, concept_before, result, cfg, concept_resumed))
++    elif cfg.get('SRU_GRU') and args.resume_checkpoint:
+         from flax.core import unfreeze
+         from flax.traverse_util import flatten_dict
+         from models.sru_gru import GATE_PATH, warmup_minibatches

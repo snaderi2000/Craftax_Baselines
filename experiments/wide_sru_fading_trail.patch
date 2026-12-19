@@ -1,0 +1,278 @@
+--- /dev/null
++++ b/symbolic_fading_trail.py
+@@ -0,0 +1,58 @@
++"""Trail-only port of symbolic_episode_memory.py at 9806ca9d1c2765e2c39a0c8a86432c881faef852."""
++from functools import partial
++
++from flax import struct
++from gymnax.environments import spaces
++import jax
++import jax.numpy as jnp
++
++from symbolic_map_memory import simulator_state
++from wrappers import GymnaxWrapper
++
++HEIGHT, WIDTH = 7, 9
++TRAIL_SIZE = HEIGHT * WIDTH
++
++
++@struct.dataclass
++class FootprintState:
++    env_state: object
++    visited: jnp.ndarray
++
++
++class FadingTrailWrapper(GymnaxWrapper):
++    def __init__(self, env, mode):
++        super().__init__(env)
++        if mode not in ('trail', 'control'):
++            raise ValueError(f'Unknown fading trail mode {mode!r}')
++        self.mode = mode
++
++    def observation_space(self, params=None):
++        size, = self._env.observation_space(params).shape
++        return spaces.Box(-jnp.inf, jnp.inf, (size + TRAIL_SIZE,), jnp.float32)
++
++    def observe(self, obs, env_state, visited):
++        raw = simulator_state(env_state)
++        row, col = raw.player_position
++        tick = raw.timestep
++        visited = visited.at[row, col].set(tick.astype(jnp.int16))
++        rows = row + jnp.arange(HEIGHT)[:, None] - HEIGHT // 2
++        cols = col + jnp.arange(WIDTH)[None, :] - WIDTH // 2
++        height, width = visited.shape
++        inside = (rows >= 0) & (rows < height) & (cols >= 0) & (cols < width)
++        last = visited[rows.clip(0, height - 1), cols.clip(0, width - 1)].astype(jnp.int32)
++        trail = jnp.where(inside & (last >= 0), jnp.exp2((last - tick) / 100.), 0.)
++        if self.mode == 'control':
++            trail = jnp.zeros_like(trail)
++        return jnp.concatenate((obs, trail.ravel())), FootprintState(env_state, visited)
++
++    @partial(jax.jit, static_argnums=(0, 2))
++    def reset(self, key, params=None):
++        obs, env_state = self._env.reset(key, params)
++        visited = jnp.full(simulator_state(env_state).map.shape, -1, jnp.int16)
++        return self.observe(obs, env_state, visited)
++
++    @partial(jax.jit, static_argnums=(0, 4))
++    def step(self, key, state, action, params=None):
++        obs, env_state, reward, done, info = self._env.step(key, state.env_state, action, params)
++        obs, state = self.observe(obs, env_state, state.visited)
++        return obs, state, reward, done, info
+--- /dev/null
++++ b/test_fading_footprints.py
+@@ -0,0 +1,52 @@
++"""Timing and orientation contract for the 914/1,024 SRU V3 trail."""
++import unittest
++
++import numpy as np
++from craftax.craftax_classic.constants import Action, BlockType
++from craftax.craftax_classic.renderer import render_craftax_symbolic
++
++import test_symbolic_motion_inputs as motion_tests
++from symbolic_motion_inputs import with_motion_inputs
++from wrappers import GymnaxWrapper
++
++
++class FootprintTest(unittest.TestCase):
++    def test_move_block_revisit_reset(self):
++        fixture = motion_tests.SymbolicMotionInputTests
++        fixture.setUpClass()
++        # Spawn (32,32), grass to the east and north, stone two tiles east.
++        raw = fixture.raw.replace(map=fixture.raw.map.at[32, 34].set(BlockType.STONE.value))
++
++        class FixedWorld(GymnaxWrapper):
++            def reset(self, key, params):
++                return render_craftax_symbolic(raw), raw
++
++        decay = 2 ** (-1 / 100)
++        # Each entry is a full observation's nonzero trail cells (row, column).
++        sequence = [
++            (None,         {(3, 4): 1}),
++            (Action.RIGHT, {(3, 3): decay,    (3, 4): 1}),
++            (Action.RIGHT, {(3, 3): decay**2, (3, 4): 1}),  # blocked by stone
++            (Action.LEFT,  {(3, 4): 1,        (3, 5): decay}),  # revisit spawn
++            (Action.UP,    {(3, 4): 1, (4, 4): decay, (4, 5): decay**2}),
++            (None,         {(3, 4): 1}),  # new episode at the same spawn
++        ]
++        for mode in ('trail', 'control'):
++            env = with_motion_inputs(FixedWorld(fixture.env), dict(
++                MOTION_INPUTS=True, SRU_FADING_TRAIL=mode))
++            for action, cells in sequence:
++                with self.subTest(mode=mode, action=action, cells=cells):
++                    if action is None:
++                        obs, state = env.reset(fixture.key, env.default_params)
++                        self.assertEqual(int((state.visited >= 0).sum()), 1)
++                    else:
++                        obs, state, _, done, _ = env.step(
++                            fixture.key, state, action.value, env.default_params)
++                        self.assertFalse(bool(done))
++                    self.assertEqual(obs.shape, (1427,))
++                    expected = np.zeros((7, 9), dtype=np.float32)
++                    if mode == 'trail':
++                        for position, value in cells.items():
++                            expected[position] = value
++                    np.testing.assert_allclose(obs[1364:].reshape(7, 9), expected,
++                                               rtol=1e-6, atol=0)
+--- a/symbolic_motion_inputs.py
++++ b/symbolic_motion_inputs.py
+@@ -78,6 +78,9 @@
+     if config.get('SYMBOLIC_ENCODER', 'mlp') != 'mlp':
+         raise ValueError('Motion inputs currently support the flat symbolic encoder only')
+     env = ClassicMotionInputWrapper(env, config.get("SRU_ACTOR_PLANT_BIT"))
++    if config.get('SRU_FADING_TRAIL'):
++        from symbolic_fading_trail import FadingTrailWrapper
++        env = FadingTrailWrapper(env, config['SRU_FADING_TRAIL'])
+     if config.get('WORLD_VIEW'):
+         from symbolic_world_view import WorldViewWrapper
+         env = WorldViewWrapper(env,config['WORLD_VIEW'])
+--- a/ppo_rnn_og.py
++++ b/ppo_rnn_og.py
+@@ -110,6 +110,12 @@
+             from models.actor_critic_neural_map import NeuralMapActorCritic
+             return NeuralMapActorCritic(self.action_dim, self.config)(hidden, x)
+         obs, dones = x
++        trail = None
++        if self.config.get('SRU_FADING_TRAIL'):
++            from symbolic_fading_trail import TRAIL_SIZE
++            if obs.shape[-1] != 1364 + TRAIL_SIZE:
++                raise ValueError('Expected motion inputs followed by a 7x9 fading trail')
++            obs, trail = obs[..., :-TRAIL_SIZE], obs[..., -TRAIL_SIZE:]
+         plant_bit = None
+         if self.config.get('SRU_ACTOR_PLANT_BIT'):
+             if obs.shape[-1] != 1365:
+@@ -146,6 +152,11 @@
+             kernel_init=orthogonal(np.sqrt(2)),
+             bias_init=constant(0.0),
+         )(obs)
++        if trail is not None:
++            # Equivalent to extra zero-initialized rows in the shared input kernel.
++            weights = self.param('trail_weights', nn.initializers.zeros,
++                                 (trail.shape[-1], self.config['LAYER_SIZE']))
++            embedding = embedding + trail @ weights
+         if world is not None:
+             embedding = embedding + world
+         embedding = nn.relu(embedding)
+@@ -411,7 +422,9 @@
+                 restored_train_state = template.replace(params=transplant_gru(restore_params, source))
+                 print(f'Transferred pretrained GRU weights at {config["START_TIMESTEPS"]:,}; '
+                       'initialized the SRU gate to identity and restarted Adam.', flush=True)
+-            elif config.get('SRU_ACTOR_PLANT_BIT') and 'plant_bit_weights' not in source['params']:
++            elif ((config.get('SRU_ACTOR_PLANT_BIT') and 'plant_bit_weights' not in source['params'])
++                  or (config.get('SRU_FADING_TRAIL') and 'trail_weights' not in source['params'])):
++                new_leaf = 'trail_weights' if config.get('SRU_FADING_TRAIL') else 'plant_bit_weights'
+                 from flax import serialization
+                 old_template = TrainState.create(apply_fn=restore_net.apply, params=source, tx=optimizer())
+                 old = checkpointer.restore(checkpoint_path, item=old_template)
+@@ -422,8 +435,8 @@
+                         if np.shape(saved) != np.shape(target):
+                             raise ValueError('Unexpected checkpoint shape change')
+                         return saved
+-                    if set(saved) - set(target) or set(target) - set(saved) - {'plant_bit_weights'}:
+-                        raise ValueError('Unexpected checkpoint keys during plant-bit transfer')
++                    if set(saved) - set(target) or set(target) - set(saved) - {new_leaf}:
++                        raise ValueError('Unexpected checkpoint keys during input transfer')
+                     return {k: extend(saved[k], v) if k in saved else v for k, v in target.items()}
+                 merged = extend(serialization.to_state_dict(old), serialization.to_state_dict(template))
+                 restored_train_state = serialization.from_state_dict(template, merged)
+@@ -968,6 +981,7 @@
+     parser.add_argument('--sru_failure_replay', action='store_true', help='Weight and retry failed training worlds until an all-22 episode.')
+     parser.add_argument('--sru_warmup_steps', type=int, default=0, help='Additional environment steps training only the SRU gate.')
+     parser.add_argument('--sru_gate_lr', type=float, default=3e-5)
++    parser.add_argument('--sru_fading_trail', choices=('trail', 'control'))
+     parser.add_argument('--sru_actor_plant_bit', choices=('true', 'zero'))
+     parser.add_argument('--sru_packed', action='store_true')
+     parser.add_argument('--sru_residual_actor_critic', action='store_true')
+--- a/ppo_experiment_config.py
++++ b/ppo_experiment_config.py
+@@ -80,6 +80,7 @@
+     sru_gru:bool=False
+     sru_packed:bool=False
+     sru_actor_plant_bit:str|None=None
++    sru_fading_trail:str|None=None
+     sru_residual_actor_critic:bool=False
+     sru_failure_replay:bool=False
+     sru_warmup_steps:int=0
+@@ -139,6 +140,10 @@
+         if not isinstance(self.reset_gru_every_step,bool):raise ValueError('reset_gru_every_step must be boolean')
+         if not isinstance(self.gru_concat_observation,bool):raise ValueError('gru_concat_observation must be boolean')
+         if not isinstance(self.motion_inputs,bool):raise ValueError('motion_inputs must be boolean')
++        if self.sru_fading_trail is not None and (
++                self.sru_fading_trail not in ('trail', 'control') or not self.sru_packed
++                or not self.motion_inputs or self.world_view or self.sru_actor_plant_bit):
++            raise ValueError('Fading trail requires a packed motion-input SRU without extra observation variants')
+         if self.sru_actor_plant_bit is not None and (
+                 self.sru_actor_plant_bit not in ('true','zero') or not self.sru_packed or not self.motion_inputs or self.world_view):
+             raise ValueError('Actor plant bit requires a motion-input packed SRU and true or zero mode')
+--- a/run_reward_shaped_architectures.py
++++ b/run_reward_shaped_architectures.py
+@@ -18,7 +18,7 @@
+ SOURCES=('ppo.py','ppo_rnn_og.py','wrappers.py','models/actor_critic.py',
+     'models/conditioned_symbolic.py','logz/batch_logging.py','evaluate_reward_shaped_ppo.py',
+     'run_reward_shaped_architectures.py','smoke_reward_shaped_ppo.py','test_reward_shaped_spatial.py',
+-    'symbolic_motion_inputs.py','symbolic_map_memory.py')
++    'symbolic_motion_inputs.py','symbolic_map_memory.py','symbolic_fading_trail.py')
+ 
+ 
+ def write_json(path,data):
+--- a/smoke_reward_shaped_ppo.py
++++ b/smoke_reward_shaped_ppo.py
+@@ -219,6 +219,25 @@
+             print('Widened crop transfer verified:', memory_report, flush=True)
+         if cfg.get('MAP_GLOBAL_READOUT') and not cfg.get('MAP_BOARD_ONLY') and 'global_reader' not in source_state['params']['params']:
+             verify_global_map_transfer(cfg, source_state['params'])
++        if cfg.get('SRU_FADING_TRAIL') and 'trail_weights' not in source_state['params']['params']:
++            from ppo_rnn_og import ActorCriticRNN, initialize_recurrent_carry
++            from symbolic_fading_trail import TRAIL_SIZE
++            parent = ActorCriticRNN(17, dict(cfg, SRU_FADING_TRAIL=None))
++            child = ActorCriticRNN(17, cfg)
++            base = source_state['params']
++            params = {'params': dict(base['params'], trail_weights=jnp.zeros((TRAIL_SIZE, cfg['LAYER_SIZE'])))}
++            key = jax.random.PRNGKey(832)
++            obs = jax.random.normal(key, (4, 2, 1364))
++            h = initialize_recurrent_carry(2, cfg)
++            resets = jnp.zeros((4, 2), bool).at[2, 0].set(True)
++            old_h, old_pi, old_v = parent.apply(base, h, (obs, resets))
++            example = jax.random.uniform(jax.random.fold_in(key, 1), (4, 2, TRAIL_SIZE))
++            for suffix in (example, jnp.zeros_like(example)):
++                inputs = jnp.concatenate((obs, suffix), axis=-1)
++                new_h, new_pi, new_v = child.apply(params, h, (inputs, resets))
++                for expected, actual in ((old_h, new_h), (old_pi.probs, new_pi.probs), (old_v, new_v)):
++                    np.testing.assert_array_equal(actual, expected)
++            memory_report['parent_equivalence_with_and_without_trail'] = True
+         if cfg.get('SRU_ACTOR_PLANT_BIT') and 'plant_bit_weights' not in source_state['params']['params']:
+             from ppo_rnn_og import ActorCriticRNN, initialize_recurrent_carry
+             old = ActorCriticRNN(17, dict(cfg, SRU_ACTOR_PLANT_BIT=None))
+@@ -409,6 +428,12 @@
+         assert variables['Dense_0']['kernel'].shape[0]==1364, 'Motion suffix did not reach the network'
+         assert recurrent, 'Motion inputs require the recurrent trainer'
+         memory_report.update(motion_inputs=True,observation_size=5462 if cfg.get('WORLD_VIEW') else 1364+int(bool(cfg.get('SRU_ACTOR_PLANT_BIT'))),explicit_odometry=True)
++        if cfg.get('SRU_FADING_TRAIL'):
++            from symbolic_fading_trail import TRAIL_SIZE
++            weights = np.asarray(variables['trail_weights'])
++            assert weights.shape == (TRAIL_SIZE, cfg['LAYER_SIZE'])
++            assert np.any(weights != 0) == (cfg['SRU_FADING_TRAIL'] == 'trail')
++            memory_report.update(observation_size=1364 + TRAIL_SIZE, fading_trail=cfg['SRU_FADING_TRAIL'])
+         if cfg.get('SRU_FAILURE_REPLAY'):
+             replay = result['runner_state'][1]
+             np.testing.assert_array_equal(replay.failures[0], state.replay_failures)
+--- a/run_ppo_study.py
++++ b/run_ppo_study.py
+@@ -13,7 +13,7 @@
+     'models/actor_critic_map_mlp.py','models/actor_critic_board_transfer.py','test_map_mlp.py','experiments/distill_single_map.py',
+     'ppo_data_parallel.py','test_ppo_data_parallel.py','test_ppo_feedforward_data_parallel.py',
+     'test_ppo_continuation_queue.py','test_gru_memory_control.py','validate_gru_delayed_cue.py',
+-    'symbolic_world_view.py','validate_world_view_transfer.py','symbolic_motion_inputs.py','test_symbolic_motion_inputs.py','ctec.py','test_ctec_map_gru.py',
++    'symbolic_fading_trail.py','test_fading_footprints.py','symbolic_world_view.py','validate_world_view_transfer.py','symbolic_motion_inputs.py','test_symbolic_motion_inputs.py','ctec.py','test_ctec_map_gru.py',
+     'models/sru_gru.py','test_sru_gru.py','models/sru_map_reconstruction.py','test_sru_map_reconstruction.py',
+     'symbolic_survival_map.py','test_symbolic_survival_map.py','recovery_resets.py','collect_recovery_bank.py',
+     'models/actor_critic_neural_map.py','symbolic_neural_map.py','test_neural_map.py',
+@@ -84,6 +84,8 @@
+     call_logged([PYTHON,'-m','unittest','-v','test_training_temperature','test_evaluation_scheduling'],gpu,attempt/'temperature_tests.log')
+     if any(job.name in ('gru','spatial_gru','spatial_map_gru','map_mlp_gru','neural_map_gru') for job in spec.architectures):
+         call_logged([PYTHON,'-m','unittest','-v','test_gru_memory_control'],gpu,attempt/'gru_memory_tests.log')
++    if spec.ppo.sru_fading_trail:
++        call_logged([PYTHON,'-m','unittest','-v','test_fading_footprints'],gpu,attempt/'trail_tests.log')
+     if spec.ppo.motion_inputs:
+         call_logged([PYTHON,'-m','unittest','-v','test_symbolic_motion_inputs'],gpu,attempt/'motion_inputs_tests.log')
+     if spec.ppo.sru_gru:

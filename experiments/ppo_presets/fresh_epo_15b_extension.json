@@ -1,0 +1,6 @@
+{
+  "study": "fresh_epo_overnight",
+  "handoff_steps": 500039680,
+  "fixed_target_steps": 15000000000,
+  "checkpoint_interval": 500000000
+}

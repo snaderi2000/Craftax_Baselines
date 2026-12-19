@@ -1,0 +1,29 @@
+{
+  "study_type": "paired_ppo",
+  "name": "transition_contrast_100m",
+  "architecture": "mlp",
+  "seeds": [101, 102, 103, 104],
+  "devices": [0, 1, 2, 3, 4, 5, 6, 7],
+  "wandb_mode": "offline",
+  "common": {
+    "rewards": {"death_penalty": 0, "lava_penalty": 0, "diamond_reward": 1, "plant_reward": 1},
+    "ppo": {
+      "num_envs": 1024, "num_steps": 64, "num_minibatches": 8, "update_epochs": 4,
+      "layer_size": 512, "lr": 0.0002, "anneal_lr": true,
+      "gamma": 0.99, "gae_lambda": 0.8, "clip_eps": 0.2, "ent_coef": 0.01,
+      "vf_coef": 0.5, "max_grad_norm": 1.0, "optimistic_resets": false,
+      "aux_horizon": 1, "aux_batch": 1024
+    },
+    "budget": {"max_steps": 100007936, "max_hours": 24, "evaluation_reserve_minutes": 45},
+    "checkpoint_milestones": [25000000, 50000000],
+    "evaluation": {
+      "common_checkpoints": {"25m": 25000000, "50m": 50000000},
+      "common_episodes": 256, "final_episodes": 1024, "batch": 64, "seed": 38904211,
+      "temperatures": [1.0], "defer_until_training_complete": true
+    }
+  },
+  "arms": {
+    "control": {"aux_task": "none", "aux_coef": 0.0},
+    "contrast": {"aux_task": "transition_contrast", "aux_coef": 0.05}
+  }
+}

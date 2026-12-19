@@ -1,0 +1,59 @@
+{
+  "name": "v2_branch_overnight_8h_practice",
+  "seed": 291265,
+  "resume_from": "wandb/run-20261120_094749-5860320f/files/policies/12199985152",
+  "resume_reset_optimizer": true,
+  "architectures": [
+    {
+      "name": "map_mlp",
+      "train_gpu": 6,
+      "evaluation_gpu": 6
+    }
+  ],
+  "rewards": {
+    "lava_penalty": 2
+  },
+  "ppo": {
+    "num_envs": 512,
+    "num_steps": 64,
+    "num_minibatches": 8,
+    "update_epochs": 4,
+    "layer_size": 512,
+    "map_global_readout": true,
+    "optimistic_resets": true,
+    "lr": 3e-06,
+    "anneal_lr": false,
+    "action_branch_bank": "concept_mapping/runs/v2_branch_overnight_8h/bank.npz",
+    "action_branch_coef": 0.05
+  },
+  "checkpoint_milestones": [
+    12201000960,
+    12204015616,
+    12224987136,
+    12249989120,
+    12274991104,
+    12299993088,
+    12324995072,
+    12349997056,
+    12374999040,
+    12400001024
+  ],
+  "budget": {
+    "max_hours": 9,
+    "evaluation_reserve_minutes": 60,
+    "max_steps": 12409995264
+  },
+  "evaluation": {
+    "common_checkpoints": {
+      "midpoint": 12324995072
+    },
+    "common_episodes": 2048,
+    "final_episodes": 2048,
+    "batch": 128,
+    "seed": 291266,
+    "world_seeds_file": "concept_mapping/runs/v2_branch_overnight_8h/heldout.json",
+    "defer_until_training_complete": true
+  },
+  "wandb_project": "Craftax_Baselines",
+  "wandb_entity": "synaderi-uc-davis"
+}

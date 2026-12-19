@@ -155,21 +155,28 @@ def main():
         RESUME_FROM=None,COMPONENT_INIT_FROM=None,SEED=50)
     if args.config_json:
         supplied={k.upper():v for k,v in json.loads(args.config_json.read_text()).items()}
-        allowed=('ENV_NAME','NUM_ENVS','NUM_STEPS','NUM_MINIBATCHES','UPDATE_EPOCHS','LAYER_SIZE',
+        allowed=('LOOPED_WORLD_MODEL','Q_REPLAY_DISTRIBUTION','Q_REPLAY_INPUT','Q_REPLAY_MODE','ENV_NAME','NUM_ENVS','NUM_STEPS','NUM_MINIBATCHES','UPDATE_EPOCHS','LAYER_SIZE',
             'GAMMA','GAE_LAMBDA','CLIP_EPS','VF_COEF','ENT_COEF','LR','MAX_GRAD_NORM','ANNEAL_LR',
             'USE_OPTIMISTIC_RESETS','OPTIMISTIC_RESET_RATIO','DEATH_PENALTY','LAVA_PENALTY',
+            'AUX_TASK','AUX_HORIZON','AUX_COEF','AUX_BATCH','NETWORK_IDBD_META_RATE','NETWORK_IDBD_INITIAL_ALPHA',
             'DIAMOND_REWARD','PLANT_REWARD','ALL22_TERMINAL_BONUS','SEED','LR_HORIZON_TIMESTEPS','MAP_VIEW_SIZE',
             'RECOVERY_BANK','RECOVERY_PROBABILITY','RESET_SEED_BANK','RESUME_RESET_OPTIMIZER','POLICY_TEMPERATURE','MAP_EMBEDDING_SIZE','MAP_GLOBAL_READOUT',
             'MAP_LANDMARKS','MAP_WARMSTART_CROP_FROM','MAP_FULL_TERRAIN','MAP_SINGLE_READOUT','MAP_INTERNAL_CROP','MAP_PATCH_MLP','MAP_SPATIAL_REGIONS','DATA_PARALLEL_DEVICES','RESET_GRU_EVERY_STEP','GRU_CONCAT_OBSERVATION','WORLD_VIEW','LOCAL_POLICY_INIT','MOTION_INPUTS','MAP_SURVIVAL_FEATURES','NEURAL_MAP_CHANNELS','NEURAL_MAP_RESET_EVERY_STEP')
         cfg.update({k:supplied[k] for k in allowed if k in supplied})
+        cfg.update({k:supplied[k] for k in ('ACTION_BRANCH_BANK','ACTION_BRANCH_COEF') if k in supplied})
         cfg['MAP_FINE_SHORTCUT'] = supplied.get('MAP_FINE_SHORTCUT', False)
         cfg['MAP_BOARD_ONLY'] = supplied.get('MAP_BOARD_ONLY', False)
         cfg['MAP_COVERAGE_BONUS'] = supplied.get('MAP_COVERAGE_BONUS', 0.)
         cfg['MAP_BOARD_ATTENTION'] = supplied.get('MAP_BOARD_ATTENTION', False)
         cfg['MAP_V1_ATTENTION_ADAPTER'] = supplied.get('MAP_V1_ATTENTION_ADAPTER', False)
+        cfg['MAP_V1_TRAIN_ALL'] = supplied.get('MAP_V1_TRAIN_ALL', False)
         cfg['MAP_V1_IMITATION_INIT'] = supplied.get('MAP_V1_IMITATION_INIT')
         cfg.update({k:v for k,v in supplied.items() if k.startswith('CTEC_')})
         cfg.update({k:v for k,v in supplied.items() if k.startswith('SRU_')})
+        cfg.update({k:v for k,v in supplied.items() if k.startswith('SEARCH_')})
+        if cfg.get('SEARCH_LEAF_WEIGHT') is not None:
+            # Exercise reward and leaf collection in two updates.
+            cfg.update(SEARCH_WARMUP_STEPS=0, SEARCH_RAMP_STEPS=1)
         cfg['TOTAL_TIMESTEPS']=2*cfg['NUM_ENVS']*cfg['NUM_STEPS']
     if args.lava_only:cfg.update(DEATH_PENALTY=0.,LAVA_PENALTY=2.,DIAMOND_REWARD=1.,PLANT_REWARD=1.)
     original_optimizer_steps=0
@@ -325,14 +332,18 @@ def main():
             leaves = jax.tree_util.tree_leaves(after[name])
             old = jax.tree_util.tree_leaves(before[name])
             assert len(leaves) == len(old)
-            for a, b in zip(leaves, old):
-                np.testing.assert_array_equal(a, b)
-            frozen.extend(leaves)
+            if cfg.get('MAP_V1_TRAIN_ALL'):
+                assert all(not np.array_equal(a, b) for a, b in zip(leaves, old)), f'Expected PPO updates in {name}'
+            else:
+                for a, b in zip(leaves, old):
+                    np.testing.assert_array_equal(a, b)
+                frozen.extend(leaves)
         adapter = jax.tree_util.tree_leaves(after['board_adapter'])
         changed = sum(not np.array_equal(a, b) for a, b in zip(adapter, jax.tree_util.tree_leaves(before['board_adapter'])))
         assert changed > 0, 'PPO did not update the board adapter'
         memory_report.update(board_only=True, observation_size=BOARD_OBS_SIZE, frozen_arrays=len(frozen),
-                             frozen_parameters=sum(x.size for x in frozen), trainable_parameters=sum(x.size for x in adapter),
+                             frozen_parameters=sum(x.size for x in frozen),
+                             trainable_parameters=sum(x.size for x in jax.tree_util.tree_leaves(after)) - sum(x.size for x in frozen),
                              changed_adapter_arrays=changed)
     elif cfg.get('MAP_BOARD_ONLY'):
         from symbolic_map_memory import BOARD_OBS_SIZE, GLOBAL_MAP_SIZE
@@ -411,6 +422,18 @@ def main():
         slots=np.asarray(result['runner_state'][1].env_state.recovery)
         assert slots.any() and (cfg['RECOVERY_PROBABILITY']==1 or not slots.all())
         memory_report['recovery_lanes_after_two_updates']=int(slots.sum())
+    if cfg.get('ACTION_BRANCH_BANK'):
+        from models.actor_critic_map_mlp import map_mlp_network
+        network = map_mlp_network(cfg)
+        with np.load(cfg['ACTION_BRANCH_BANK']) as bank:
+            obs, actions = bank['observations'], bank['actions']
+            gaps = np.diff(bank['wins'].mean(axis=2), axis=1).ravel()
+        def margins(params):
+            pi, _ = network.apply(params, obs)
+            return np.diff(np.take_along_axis(np.asarray(pi.logits), actions, axis=1),axis=1).ravel()
+        shift = np.average(np.sign(gaps)*(margins(state.params)-margins(source_state['params'])), weights=np.abs(gaps))
+        assert np.isfinite(shift)
+        memory_report['branch_preferred_log_odds_shift'] = float(shift)
     if cfg.get('NEURAL_MAP_CHANNELS',0):
         neural_carry=result['runner_state'][-3]
         assert float(np.abs(np.asarray(neural_carry[1])).max())>0
@@ -421,6 +444,20 @@ def main():
     (out/'config.json').write_text(json.dumps(cfg,indent=2)+'\n')
     actual_steps=cfg.get('START_TIMESTEPS',0)+completed_updates*cfg['NUM_ENVS']*cfg['NUM_STEPS']
     full_checkpoint = cfg.get('DATA_PARALLEL_DEVICES',1)>1 or cfg.get('SRU_GRU',False)
+    if cfg.get('LOOPED_WORLD_MODEL'):
+        assert all(np.isfinite(np.asarray(x)).all() for x in jax.tree_util.tree_leaves(state.world_opt))
+        assert np.any(np.asarray(state.params['params']['world_readout']['kernel']) != 0)
+        full_checkpoint = True
+    if cfg.get('NETWORK_IDBD_META_RATE') is not None:
+        from network_idbd import diagnostics, sutton_diagnostics
+        initial_alpha = cfg.get('NETWORK_IDBD_INITIAL_ALPHA')
+        measured = diagnostics(state.opt_state) if initial_alpha is None else sutton_diagnostics(state.opt_state, initial_alpha)
+        rms = float(measured['training/idbd_log_gain_rms'])
+        assert np.isfinite(rms) and rms > 0
+        if initial_alpha is None:
+            assert rms < 1.4
+        assert int(state.opt_state.count) == int(state.step)
+        full_checkpoint = True
     if full_checkpoint:
         from ppo_data_parallel import checkpoint_train_state
         checkpoint_value=checkpoint_train_state(state)

@@ -1,0 +1,12 @@
+{
+  "name": "sutton_idbd_gru_250m",
+  "matched_study": "network_idbd_gru_250m",
+  "reference_arm": "adam",
+  "seeds": [121, 122, 123, 124],
+  "overrides": {
+    "network_idbd_initial_alpha": 0.05,
+    "network_idbd_meta_rate": 0.01,
+    "anneal_lr": false,
+    "lr": 0.05
+  }
+}

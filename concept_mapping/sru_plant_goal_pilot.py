@@ -47,6 +47,43 @@ def logits_for(goal, head, features, logits):
     return logits + goal * (features @ head["actor"] + head["bias"])
 
 
+def goal_head_optimizer():
+    """Clipped PPO on frozen features for a finite-horizon option."""
+    adam=optax.chain(optax.clip_by_global_norm(1.),optax.adam(2e-4))
+    @jax.jit
+    def update(head,opt,records,key):
+        feat,base,action,oldlog,value,reward,active,done,_=records
+        def backward(c,x):
+            next_adv,next_v=c
+            r,v,d=x
+            adv=r+.99*(~d)*next_v-v+.99*.8*(~d)*next_adv
+            return (adv,v),adv
+        # The task is harvest within 64 steps; the imposed horizon terminates the task.
+        zero=jnp.zeros_like(value[0])
+        _,advantages=jax.lax.scan(backward,(zero,zero),(reward.astype(float),value,done|~active),reverse=True)
+        flat=lambda x:x.reshape((-1,*x.shape[2:]))
+        data=tuple(map(flat,(feat,base,action,oldlog,value,advantages,advantages+value,active)))
+        def epoch(c,k):
+            def mini(c,index):
+                head,opt=c
+                f,b,a,lp,v,adv,target,mask=(x[index] for x in data)
+                mean=lambda x:(x*mask).sum()/mask.sum().clip(1)
+                adv=(adv-mean(adv))/jnp.sqrt(mean((adv-mean(adv))**2)+1e-8)
+                def loss(h):
+                    ll=jax.nn.log_softmax(logits_for(1,h,f,b))
+                    ratio=jnp.exp(jnp.take_along_axis(ll,a[:,None],axis=-1)[:,0]-lp)
+                    pred=f@h["value"]+h["offset"]
+                    vf=jnp.maximum((pred-target)**2,(v+jnp.clip(pred-v,-.2,.2)-target)**2)
+                    return mean(-jnp.minimum(ratio*adv,ratio.clip(.8,1.2)*adv)+.25*vf+.01*(jnp.exp(ll)*ll).sum(-1))
+                grad=jax.grad(loss)(head)
+                diff,opt=adam.update(grad,opt,head)
+                return (optax.apply_updates(head,diff),opt),None
+            ix=jax.random.permutation(k,action.size).reshape(8,-1)
+            return jax.lax.scan(mini,c,ix)[0],None
+        return jax.lax.scan(epoch,(head,opt),jax.random.split(key,4))[0]
+    return adam,update
+
+
 def main(args):
     out = RUNS / "sru_12p5b_offscreen_plant_goal" if args.offscreen else OUT
     if args.offscreen and args.stage == "screen-train":
@@ -243,41 +280,10 @@ def main(args):
         args.updates = min(args.updates, (TOTAL_CAP - prior_slots - heldout["simulator_slots"])//65536)
         assert args.updates > 0
         print("Budgeted updates", args.updates, flush=True)
-    adam=optax.chain(optax.clip_by_global_norm(1.),optax.adam(2e-4))
+    adam,update=goal_head_optimizer()
     head=zero_head()
     opt=adam.init(head)
     sample=jax.jit(roll)
-    @jax.jit
-    def update(head,opt,records,key):
-        feat,base,action,oldlog,value,reward,active,done,_=records
-        def backward(c,x):
-            next_adv,next_v=c
-            r,v,d=x
-            adv=r+.99*(~d)*next_v-v+.99*.8*(~d)*next_adv
-            return (adv,v),adv
-        # The task is harvest within 64 steps; the imposed horizon terminates the task.
-        zero=jnp.zeros_like(value[0])
-        _,advantages=jax.lax.scan(backward,(zero,zero),(reward.astype(float),value,done|~active),reverse=True)
-        flat=lambda x:x.reshape((-1,*x.shape[2:]))
-        data=tuple(map(flat,(feat,base,action,oldlog,value,advantages,advantages+value,active)))
-        def epoch(c,k):
-            def mini(c,index):
-                head,opt=c
-                f,b,a,lp,v,adv,target,mask=(x[index] for x in data)
-                mean=lambda x:(x*mask).sum()/mask.sum().clip(1)
-                adv=(adv-mean(adv))/jnp.sqrt(mean((adv-mean(adv))**2)+1e-8)
-                def loss(h):
-                    ll=jax.nn.log_softmax(logits_for(1,h,f,b))
-                    ratio=jnp.exp(jnp.take_along_axis(ll,a[:,None],axis=-1)[:,0]-lp)
-                    pred=f@h["value"]+h["offset"]
-                    vf=jnp.maximum((pred-target)**2,(v+jnp.clip(pred-v,-.2,.2)-target)**2)
-                    return mean(-jnp.minimum(ratio*adv,ratio.clip(.8,1.2)*adv)+.25*vf+.01*(jnp.exp(ll)*ll).sum(-1))
-                grad=jax.grad(loss)(head)
-                diff,opt=adam.update(grad,opt,head)
-                return (optax.apply_updates(head,diff),opt),None
-            ix=jax.random.permutation(k,action.size).reshape(8,-1)
-            return jax.lax.scan(mini,c,ix)[0],None
-        return jax.lax.scan(epoch,(head,opt),jax.random.split(key,4))[0]
     for u in range(args.updates):
         rng=jax.random.fold_in(jax.random.PRNGKey(99817),u)
         choice,stream,learn=jax.random.split(rng,3)

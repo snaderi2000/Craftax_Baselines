@@ -1,0 +1,16 @@
+{
+  "name": "trail_trajectory20_extension_queue",
+  "primary": "concept_mapping/runs/trail_trajectory20_overnight",
+  "seeds": [71, 72],
+  "max_steps": 10240000,
+  "checkpoints": [2560000, 10240000],
+  "evaluation_worlds": 512,
+  "attention_slots": 64,
+  "evaluation_reserve_minutes": 12,
+  "ordered_pairs": [
+    ["attention", "current_only"],
+    ["prior"],
+    ["hold10", "hold40"],
+    ["erase"]
+  ]
+}

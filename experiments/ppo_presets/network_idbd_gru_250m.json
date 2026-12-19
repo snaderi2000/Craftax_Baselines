@@ -1,0 +1,80 @@
+{
+  "study_type": "paired_ppo",
+  "name": "network_idbd_gru_250m",
+  "architecture": "gru",
+  "seeds": [
+    121,
+    122,
+    123,
+    124
+  ],
+  "devices": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+  ],
+  "wandb_mode": "online",
+  "common": {
+    "rewards": {
+      "death_penalty": 0,
+      "lava_penalty": 0,
+      "diamond_reward": 1,
+      "plant_reward": 1
+    },
+    "ppo": {
+      "num_envs": 512,
+      "num_steps": 64,
+      "num_minibatches": 8,
+      "update_epochs": 4,
+      "layer_size": 256,
+      "lr": 0.0002,
+      "anneal_lr": true,
+      "gamma": 0.99,
+      "gae_lambda": 0.8,
+      "clip_eps": 0.2,
+      "ent_coef": 0.01,
+      "vf_coef": 0.5,
+      "max_grad_norm": 1.0,
+      "optimistic_resets": false,
+      "gru_concat_observation": true,
+      "motion_inputs": true,
+      "lr_horizon_timesteps": 1000000000
+    },
+    "budget": {
+      "max_steps": 250019840,
+      "max_hours": 24,
+      "evaluation_reserve_minutes": 45
+    },
+    "checkpoint_milestones": [
+      50000000,
+      100000000,
+      175000000
+    ],
+    "evaluation": {
+      "common_checkpoints": {
+        "50m": 50000000,
+        "100m": 100000000,
+        "175m": 175000000
+      },
+      "common_episodes": 256,
+      "final_episodes": 1024,
+      "batch": 64,
+      "seed": 29112677,
+      "temperatures": [
+        1.0
+      ],
+      "defer_until_training_complete": true
+    }
+  },
+  "arms": {
+    "adam": {},
+    "idbd": {
+      "network_idbd_meta_rate": 0.001
+    }
+  }
+}

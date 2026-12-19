@@ -167,25 +167,19 @@ def selected_pin(terrain, pos, rng, prefer_detour):
     return targets[i], int(distance[i]), int(direct[i]), bool(away[i])
 
 
-def live_evaluation(out, world_count, batch_size=64):
-    cfg, path, weights = model()
-    assert str(path) == json.loads((out/'training.json').read_text())['checkpoint']
-    base = map_mlp_network(cfg)
-    reader = GlobalMapReader(cfg['LAYER_SIZE'], features_only=True, spatial_regions=True)
-    reader_weights = {'params': weights['params']['global_reader']}
-    env = with_map_memory(make_craftax_env_from_name(cfg['ENV_NAME'], False), cfg)
-    default = env.default_params
-    modes = ('local', 'map', 'base')
-    heads = {k: Worker(k == 'map') for k in modes if k != 'base'}
-    head_weights = {k: serialization.msgpack_restore((out / (k+'.msgpack')).read_bytes()) for k in heads}
-    reset = jax.vmap(env.reset, in_axes=(0, None))
-    step = jax.vmap(env.step, in_axes=(0, 0, 0, None))
-    def keys(worlds, n):
-        return jax.vmap(lambda w: jax.random.fold_in(jax.random.PRNGKey(n), w))(worlds)
-    def tick_keys(original, t):
-        return jax.vmap(lambda k: jax.random.fold_in(k, t))(original)
-    choose = jax.vmap(jax.random.categorical)
+def keys(worlds, n):
+    return jax.vmap(lambda w: jax.random.fold_in(jax.random.PRNGKey(n), w))(worlds)
 
+
+def tick_keys(original, t):
+    return jax.vmap(lambda k: jax.random.fold_in(k, t))(original)
+
+
+def pin_start_generator(env, base, weights):
+    reset = jax.vmap(env.reset, in_axes=(0, None))
+    default = env.default_params
+    step = jax.vmap(env.step, in_axes=(0, 0, 0, None))
+    choose = jax.vmap(jax.random.categorical)
     @jax.jit
     def warmup(worlds):
         obs, state = reset(jax.vmap(jax.random.PRNGKey)(worlds), default)
@@ -197,6 +191,24 @@ def live_evaluation(out, world_count, batch_size=64):
             obs, state, _, died, _ = step(tick_keys(dk, t), state, action, default)
             return (obs, state, done | died), None
         return jax.lax.scan(one, (obs, state, jnp.zeros(len(worlds), bool)), jnp.arange(PREFIX))[0]
+
+    return warmup
+
+
+def live_evaluation(out, world_count, batch_size=64):
+    cfg, path, weights = model()
+    assert str(path) == json.loads((out/'training.json').read_text())['checkpoint']
+    base = map_mlp_network(cfg)
+    reader = GlobalMapReader(cfg['LAYER_SIZE'], features_only=True, spatial_regions=True)
+    reader_weights = {'params': weights['params']['global_reader']}
+    env = with_map_memory(make_craftax_env_from_name(cfg['ENV_NAME'], False), cfg)
+    default = env.default_params
+    modes = ('local', 'map', 'base')
+    heads = {k: Worker(k == 'map') for k in modes if k != 'base'}
+    head_weights = {k: serialization.msgpack_restore((out / (k+'.msgpack')).read_bytes()) for k in heads}
+    warmup = pin_start_generator(env, base, weights)
+    step = jax.vmap(env.step, in_axes=(0, 0, 0, None))
+    choose = jax.vmap(jax.random.categorical)
 
     def build_rollout(mode):
         @jax.jit

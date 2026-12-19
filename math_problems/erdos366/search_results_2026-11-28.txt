@@ -1,0 +1,44 @@
+Consecutive positive cubefull integers
+Erdős 366, cubefull variant, 2026-11-28
+
+Height search
+For every 1 <= n <= 10^28 the search tested the pair n, n+1.
+The next integer after the endpoint is included for the boundary test.
+c++ -O3 -std=c++17 check_cubefull_pairs.cpp -o /tmp/cubefull-pairs
+/tmp/cubefull-pairs --self-test
+/tmp/cubefull-pairs 28
+bound 10000000000000000000000000000 total 9980028172 even 7060341231 odd_filtered 799776091 fingerprint_matches 0 exact_pairs 0
+
+Gap between the roots of the largest cube divisors
+For x > y, write d = x-y. The Lean bound gives y < 5*d^2 for d >= 2
+and y < 12 for d = 1. Equal roots are impossible. These bounds hold at every height.
+The program tests coefficients A dividing x^2 and B dividing y^2 in both orientations.
+c++ -O3 -std=c++17 -pthread check_cube_base_gaps.cpp -o /tmp/base-gaps
+/tmp/base-gaps --self-test
+/tmp/base-gaps 2000 4
+max_base_gap=2000 base_pairs=13343333007 distinct_cubefull_pairs=0
+
+Gap between the cube-free parts as well as the cube roots
+Both gaps are at most 1000. The endpoints have unrestricted height.
+python3 check_cube_part_gaps.py 1000 1000 --gp gp
+coprime_gap_pairs=608383 positive_representations=1052 canonical_representations=835 largest_canonical_lower_endpoint=94532641380593 cubefull_pairs=[]
+
+One prime fourth or fifth power times a cube on each side
+For p^i*u^3 and q^j*v^3, i and j range over 4 and 5 and p and q are distinct primes.
+The finite search bounds the cube base on the side with the larger coefficient.
+python3 check_two_prime_cofactors.py 20000 --small-roots 1024
+Primes through 20000: 2262; coefficient pairs: 10228764; denominator bound: 1000000000000000000000000000000000000000000000000000000000000
+Exact continued-fraction searches: 2692068; cubefull pairs: []
+Raw cube bases up to 1024: 459 coefficient pairs excluded at every height by uniqueness; cubefull pairs: []
+python3 check_two_prime_cofactors.py 5000 --thue-smaller-prime 31 --gp gp
+Smaller prime <= 31; larger prime <= 4999; 29172 coefficient pairs; 6993 surviving cubic Thue equations.
+All 6993 equations completed; 68 positive unit differences; cubefull pairs: []
+
+Cubefull integers of the form x^2+1, x positive
+The cube-free part is at most 50000. The Gaussian Thue search leaves the size of x unrestricted.
+Odd x have exactly one factor of 2 in x^2+1.
+python3 check_square_plus_one.py 50000 --gp gp
+cubefree bound 50000; Gaussian forms 7844; positive even roots 151; roots with cubefull x²+1 []
+
+The Thue runs used PARI/GP 2.19.1 with thueinit(polynomial,1).
+The C++ and Python enumerations are separate from the Lean 4.33.1 proofs.

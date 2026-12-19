@@ -17,7 +17,9 @@ SOURCES=('ppo_experiment_config.py','run_ppo_study.py','ppo.py','ppo_rnn_og.py',
     'models/sru_gru.py','test_sru_gru.py','models/sru_map_reconstruction.py','test_sru_map_reconstruction.py',
     'symbolic_survival_map.py','test_symbolic_survival_map.py','recovery_resets.py','collect_recovery_bank.py',
     'models/actor_critic_neural_map.py','symbolic_neural_map.py','test_neural_map.py',
-    'failure_seed_replay.py','test_failure_seed_replay.py')
+    'failure_seed_replay.py','test_failure_seed_replay.py',
+    'network_idbd.py','aux_prediction.py','transition_contrast.py','experiments/paired_ppo_study.py',
+    'models/one_step_search.py','models/replay_q.py','models/looped_symbolic_world.py','test_looped_symbolic_world.py')
 
 
 def source_hashes():return {name:hashlib.sha256((ROOT/name).read_bytes()).hexdigest() for name in SOURCES}
@@ -284,7 +286,27 @@ def main():
     action=p.add_mutually_exclusive_group();action.add_argument('--prepare',action='store_true')
     action.add_argument('--smoke',action='store_true');action.add_argument('--launch',action='store_true')
     action.add_argument('--queue',action='store_true');action.add_argument('--queue-worker',action='store_true')
-    args=p.parse_args();spec=Experiment.load(args.config)
+    args=p.parse_args()
+    config=json.loads(args.config.read_text())
+    if config.get('study_type')=='paired_ppo':
+        from experiments.paired_ppo_study import entry
+        return entry(args, config)
+    if config.get('study_type')=='fresh_epo_pair':
+        from experiments.fresh_epo_study import entry
+        return entry(args, config)
+    if config.get('study_type')=='trail_epo':
+        from run_trail_epo_study import entry
+        return entry(args, config)
+    if config.get('study_type')=='wide_gtrxl_memory':
+        from experiments.wide_gtrxl_study import entry
+        return entry(args, config)
+    if config.get('study_type')=='gtrxl_memory':
+        from experiments.gtrxl_study import entry
+        return entry(args, config)
+    if config.get('study_type')=='trajectory_concepts':
+        from experiments.trajectory_concepts_study import entry
+        return entry(args, config)
+    spec=Experiment.load(args.config)
     study=(args.out or ROOT/'concept_mapping/runs'/spec.name).resolve()
     if args.queue:queue(spec,study);return
     if args.queue_worker:queue_worker(study);return

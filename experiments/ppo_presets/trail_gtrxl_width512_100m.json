@@ -1,0 +1,53 @@
+{
+  "name": "trail_gtrxl_width512_100m",
+  "study_type": "wide_gtrxl_memory",
+  "parent_config": "concept_mapping/runs/wide_sru_20p2b_fading_trail/trail/gru/inference_config.json",
+  "parent_checkpoint": "concept_mapping/runs/wide_sru_20p2b_fading_trail/trainer/wandb/run-20261128_025832-eefdab04/files/policies/20499922944",
+  "seeds": [
+    81,
+    82
+  ],
+  "arms": [
+    "gtrxl"
+  ],
+  "online": {
+    "width": 512,
+    "heads": 4,
+    "memory_length": 64,
+    "num_envs": 512,
+    "num_steps": 64,
+    "minibatches": 8,
+    "update_epochs": 4,
+    "learning_rate": 3e-05,
+    "gamma": 0.99,
+    "gae_lambda": 0.8,
+    "clip_eps": 0.2,
+    "entropy_coef": 0.01,
+    "vf_coef": 0.5,
+    "max_grad_norm": 1.0,
+    "distill_steps": 2097152,
+    "max_steps": 100000000,
+    "checkpoints": [
+      10000000,
+      100000000
+    ],
+    "eval_seed": 40712891,
+    "eval_worlds": 512,
+    "intermediate_worlds": 512,
+    "eval_batch": 64,
+    "eval_max_steps": 10000,
+    "evaluate_erased": true,
+    "log_every": 10
+  },
+  "comparison_study": "concept_mapping/runs/trail_gtrxl_memory_1b",
+  "gpus_by_seed": {
+    "81": [
+      4,
+      5
+    ],
+    "82": [
+      6,
+      7
+    ]
+  }
+}
