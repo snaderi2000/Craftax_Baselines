@@ -77,5 +77,9 @@ class ContinuationQueueTests(unittest.TestCase):
         (checkpoint/'_METADATA').unlink()
         with self.assertRaisesRegex(RuntimeError,'incomplete'):resolve_queued_resume(spec)
 
+    def test_fresh_run_can_wait_for_devices_without_inheriting_state(self):
+        fresh = replace(self.spec, resume_after=None)
+        self.assertEqual(resolve_queued_resume(fresh), fresh.to_dict())
+
 
 if __name__=='__main__':unittest.main()

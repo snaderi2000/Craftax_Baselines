@@ -1,0 +1,76 @@
+{
+  "name": "sru_symbolic_resnet_1024_distilled_120m_plus2b_ppo",
+  "seed": 50,
+  "architectures": [
+    {
+      "name": "gru",
+      "train_gpu": 4,
+      "evaluation_gpu": 4,
+      "train_gpus": [
+        4,
+        7
+      ]
+    }
+  ],
+  "rewards": {
+    "death_penalty": 0,
+    "lava_penalty": 2,
+    "diamond_reward": 1,
+    "plant_reward": 1
+  },
+  "ppo": {
+    "num_envs": 2048,
+    "num_steps": 64,
+    "update_epochs": 4,
+    "num_minibatches": 8,
+    "gamma": 0.99,
+    "gae_lambda": 0.8,
+    "clip_eps": 0.2,
+    "vf_coef": 0.5,
+    "ent_coef": 0.01,
+    "lr": 0.0002,
+    "lr_horizon_timesteps": 15000000000,
+    "max_grad_norm": 1.0,
+    "layer_size": 1024,
+    "anneal_lr": true,
+    "optimistic_resets": false,
+    "gru_concat_observation": true,
+    "motion_inputs": true,
+    "sru_gru": true,
+    "sru_residual_actor_critic": true,
+    "sru_gate_lr": 0.0002,
+    "sru_warmup_steps": 0,
+    "sru_identity_coef": 0.0
+  },
+  "budget": {
+    "max_hours": 72,
+    "evaluation_reserve_minutes": 60,
+    "max_steps": 2120089600
+  },
+  "evaluation": {
+    "common_checkpoints": {
+      "ppo_100m": 220069888,
+      "ppo_500m": 620101632,
+      "ppo_1b": 1120141312
+    },
+    "common_episodes": 1024,
+    "final_episodes": 1024,
+    "batch": 64,
+    "seed": 24261125,
+    "temperatures": [
+      1.0
+    ],
+    "defer_until_training_complete": true
+  },
+  "wandb_project": "Craftax_Baselines",
+  "wandb_entity": "synaderi-uc-davis",
+  "checkpoint_milestones": [
+    130154496,
+    220069888,
+    370147328,
+    620101632,
+    1120141312,
+    1620180992
+  ],
+  "resume_from": "concept_mapping/runs/sru_symbolic_resnet_1024_distillation_14p1b_120m/files/policies/120061952"
+}

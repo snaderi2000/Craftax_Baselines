@@ -14,6 +14,8 @@ LOCAL = 1364  # Original 1345 symbolic inputs and 19 motion inputs.
 
 
 def augment(obs, state, mode):
+    if mode == ORACLE_MODE:
+        return oracle_regions(obs, state)
     raw = simulator_state(state)
     if raw.map.shape != (SIZE, SIZE) or obs.shape != (LOCAL,):
         raise ValueError('World view requires Classic and the local motion observation')
@@ -41,7 +43,7 @@ class WorldViewWrapper(GymnaxWrapper):
         self.mode=mode
 
     def observation_space(self,params=None):
-        return spaces.Box(-jnp.inf,jnp.inf,(LOCAL+SIZE**2+2,),jnp.float32)
+        return spaces.Box(-jnp.inf,jnp.inf,(LOCAL + (REGIONS + 3 if self.mode == ORACLE_MODE else SIZE**2 + 2),),jnp.float32)
 
     @partial(jax.jit,static_argnums=(0,2))
     def reset(self,key,params=None):
@@ -75,12 +77,13 @@ class WorldReader(nn.Module):
                         bias_init=nn.initializers.zeros,name='residual')(features)
 
 
-def transplant(target, source):
-    """Copy every old parameter, leaving only the new reader at initialization."""
+def transplant(target, source, new_module='world_reader'):
+    """Copy every old parameter, leaving only the named additions at initialization."""
     new=unfreeze(target)
     old=unfreeze(source)
-    if set(new['params']) != set(old['params']) | {'world_reader'} or 'world_reader' in old['params']:
-        raise ValueError('Expected a local GRU checkpoint and an expanded motion GRU')
+    additions = {new_module} if isinstance(new_module, str) else set(new_module)
+    if set(new['params']) != set(old['params']) | additions or additions.intersection(old['params']):
+        raise ValueError(f'Expected only these new parameter groups: {sorted(additions)}')
     for name,value in old['params'].items():
         expected=new['params'][name]
         if jax.tree_util.tree_structure(value)!=jax.tree_util.tree_structure(expected):
@@ -95,3 +98,57 @@ def source_params(path):
     from orbax.checkpoint import PyTreeCheckpointer
     p=Path(path).resolve()
     return PyTreeCheckpointer().restore(str(p/'default' if (p/'default').is_dir() else p))['params']
+
+
+ORACLE_MODE = 'oracle_regions_16'
+REGIONS = 64
+CACHE_WIDTH = 32
+
+
+def oracle_regions(obs, state):
+    """Read every terrain tile and encode the terrain types present per 8x8 region."""
+    raw = simulator_state(state)
+    refresh = raw.timestep % 16 == 0
+
+    def read(_):
+        tiles = raw.map.reshape(8, 8, 8, 8).transpose(0, 2, 1, 3).reshape(REGIONS, 64)
+        # Classic terrain IDs fit exactly in a float32 bitset after conversion.
+        masks = jnp.bitwise_or.reduce(jnp.left_shift(1, tiles.astype(jnp.int32)), axis=-1)
+        return jnp.concatenate((masks, raw.player_position)).astype(jnp.float32)
+
+    summary = jax.lax.cond(refresh, read, lambda _: jnp.zeros(REGIONS + 2), None)
+    return jnp.concatenate((obs, summary, refresh[None]))
+
+
+class PeriodicRegionReader(nn.Module):
+    @nn.compact
+    def __call__(self, cache, embedding, suffix):
+        # Define shared weights outside the scan, applying attention only on reads.
+        width = CACHE_WIDTH
+        q = self.param('query', nn.initializers.lecun_normal(), (embedding.shape[-1], width))
+        k = self.param('key', nn.initializers.lecun_normal(), (19, width))
+        v = self.param('value', nn.initializers.lecun_normal(), (19, width))
+        centers = jnp.indices((8, 8)).reshape(2, -1).T * 8 + 3.5
+
+        def step(previous, inputs):
+            local, snapshot = inputs
+            refresh = snapshot[:, -1].astype(bool)
+
+            def attend(_):
+                masks = snapshot[:, :REGIONS].astype(jnp.int32)
+                terrain = (masks[..., None] >> jnp.arange(17)) & 1
+                relative = (centers - snapshot[:, None, REGIONS:REGIONS+2]) / 64
+                tokens = jnp.concatenate((terrain, relative), axis=-1)
+                query = nn.tanh(local @ q)
+                scores = jnp.einsum('brk,bk->br', tokens @ k, query) / width**0.5
+                weights = nn.softmax(scores, axis=-1)
+                read = jnp.einsum('br,brf->bf', weights, tokens) @ v
+                return jnp.where(refresh[:, None], read, previous)
+
+            new = jax.lax.cond(jnp.any(refresh), attend, lambda _: previous, None)
+            return new, new
+
+        cache, values = jax.lax.scan(step, cache, (embedding, suffix))
+        residual = nn.Dense(embedding.shape[-1], kernel_init=nn.initializers.zeros,
+                            use_bias=False, name='residual')(values)
+        return cache, residual

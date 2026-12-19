@@ -58,7 +58,8 @@ class OracleTests(unittest.TestCase):
                 reward=jnp.where(state>0,100.,-.1)
                 return jnp.zeros(1345),state+1,reward,jnp.asarray(True),{}
         recurrent=make_oracle_recurrent(ToyPolicyValue(),Env())
-        embedding=dict(state=jnp.zeros(2,jnp.int32),hidden=jnp.zeros((2,1)),terminal=jnp.zeros(2,bool))
+        embedding=dict(state=jnp.zeros(2,jnp.int32),hidden=jnp.zeros((2,1)),terminal=jnp.zeros(2,bool),
+                       branch_key=jax.random.split(jax.random.PRNGKey(9),2))
         out,child=recurrent({},jax.random.PRNGKey(1),jnp.zeros(2,jnp.int32),embedding)
         np.testing.assert_allclose(out.reward,-.1);np.testing.assert_array_equal(out.discount,0.)
         np.testing.assert_array_equal(out.value,0.)

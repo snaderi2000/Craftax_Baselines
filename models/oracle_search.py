@@ -23,6 +23,27 @@ class OraclePolicyValue(SymbolicEZ):
         return self.prediction(self.represent(h,obs,previous_action,previous_reward,reset))
 
 
+def simulator_root(state, key, batch_size):
+    search_key, simulator_key = jax.random.split(key)
+    embedding = dict(state=state, terminal=jnp.zeros(batch_size, bool),
+                     branch_key=jax.random.split(simulator_key, batch_size))
+    return search_key, embedding
+
+
+def simulate_edge(env, actions, embedding):
+    # mctx can expand the same edge repeatedly at the depth cutoff. Keep
+    # its one sampled outcome consistent for the lifetime of this tree.
+    edge_keys = jax.vmap(jax.random.fold_in)(embedding['branch_key'], actions)
+    keys = jax.vmap(jax.random.split)(edge_keys)
+    state, finished = embedding['state'], embedding['terminal']
+    obs, next_state, reward, done, _ = jax.vmap(env.step, in_axes=(0, 0, 0, None))(
+        keys[:, 0], state, actions, env.default_params)
+    next_state = jax.tree_util.tree_map(lambda old, new: jnp.where(
+        finished.reshape((len(actions),) + (1,) * (old.ndim - 1)), old, new), state, next_state)
+    child = dict(state=next_state, terminal=finished | done, branch_key=keys[:, 1])
+    return obs, jnp.where(finished, 0., reward), child
+
+
 def make_oracle_recurrent(model,env):
     """Functional simulator branches; terminal branches are absorbing.
 
@@ -31,29 +52,26 @@ One stochastic sample is used per expanded edge, not an expectation over all
 possible environment outcomes (this is not stochastic/chance-node MCTS).
 """
     def recurrent(params,key,actions,embedding):
-        state,h,finished=embedding['state'],embedding['hidden'],embedding['terminal']
-        obs,next_state,reward,done,_=jax.vmap(env.step,in_axes=(0,0,0,None))(
-            jax.random.split(key,len(actions)),state,actions,env.default_params)
-        next_state=jax.tree_util.tree_map(lambda old,new:jnp.where(
-            finished.reshape((len(actions),)+(1,)*(old.ndim-1)),old,new),state,next_state)
-        reward=jnp.where(finished,0.,reward)
-        terminal=finished|done
+        h,finished=embedding['hidden'],embedding['terminal']
+        obs,reward,child=simulate_edge(env,actions,embedding)
+        terminal=child['terminal']
         next_h=model.apply(params,h,obs,actions,reward,jnp.zeros(len(actions),bool),method=model.represent)
         next_h=jnp.where(finished[:,None],h,next_h)
         logits,value=model.apply(params,next_h,method=model.prediction)
         result=mctx.RecurrentFnOutput(reward=reward,discount=.99*(1-terminal),
             prior_logits=jnp.where(terminal[:,None],0.,logits),
             value=jnp.where(terminal,0.,scalar_decode(value)))
-        return result,dict(state=next_state,hidden=next_h,terminal=terminal)
+        return result,dict(child,hidden=next_h)
     return recurrent
 
 
 def oracle_search(model,params,env,state,h,key,simulations=32,max_depth=5,
                   candidates=8,gumbel_scale=1.):
     logits,value=model.apply(params,h,method=model.prediction)
+    key,embedding=simulator_root(state,key,h.shape[0])
     result=mctx.gumbel_muzero_policy(params,key,
-        mctx.RootFnOutput(prior_logits=logits,value=scalar_decode(value),embedding=dict(
-            state=state,hidden=h,terminal=jnp.zeros(h.shape[0],bool))),
+        mctx.RootFnOutput(prior_logits=logits,value=scalar_decode(value),
+            embedding=dict(embedding,hidden=h)),
         make_oracle_recurrent(model,env),num_simulations=simulations,
         max_num_considered_actions=min(candidates,simulations),max_depth=max_depth,
         gumbel_scale=gumbel_scale,

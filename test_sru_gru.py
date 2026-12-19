@@ -15,6 +15,66 @@ from ppo_rnn_og import ActorCriticRNN, initialize_recurrent_carry
 
 
 class SruGruTest(unittest.TestCase):
+    def test_normalized_residual_heads_share_the_observation_and_memory(self):
+        cfg = dict(LAYER_SIZE=16, SRU_GRU=True, GRU_CONCAT_OBSERVATION=True, SRU_RESIDUAL_ACTOR_CRITIC=True)
+        net = ActorCriticRNN(17, cfg)
+        key = jax.random.PRNGKey(52)
+        obs = jax.random.normal(key, (3, 4, 19))
+        resets = jnp.ones((3, 4), bool)
+        hidden = initialize_recurrent_carry(4, cfg)
+        params = net.init(key, hidden, (obs, resets))
+        h, pi, value = net.apply(params, hidden, (obs, resets))
+        h_alt, pi_alt, v_alt = net.apply(params, hidden + 1, (obs, resets))
+        self.assertEqual(pi.logits.shape, (3, 4, 17))
+        self.assertEqual(value.shape, (3, 4))
+        for a, b in ((h,h_alt), (pi.logits,pi_alt.logits), (value,v_alt)):
+            np.testing.assert_array_equal(a,b)
+        for name in ('actor_head','critic_head'):
+            head = params['params'][name]
+            self.assertEqual(head['Dense_0']['kernel'].shape, (32, 16))
+            self.assertIn('DenseResBlock_0', head)
+            self.assertIn('DenseResBlock_1', head)
+
+    def test_residual_placements_preserve_outputs_and_match_capacity(self):
+        from symbolic_world_view import transplant
+        cfg = dict(LAYER_SIZE=16, SRU_GRU=True, GRU_CONCAT_OBSERVATION=True)
+        old = ActorCriticRNN(17, cfg)
+        key = jax.random.PRNGKey(10)
+        inputs = (jax.random.normal(key, (4, 2, 19)),
+                  jnp.zeros((4, 2), bool).at[2, 0].set(True))
+        hidden = jax.random.normal(key, (2, 16))
+        params = old.init(key, hidden, inputs)
+        h, pi, v = old.apply(params, hidden, inputs)
+        for placement, names in [('encoder', {'encoder_residual'}),
+                                 ('heads', {'actor_residual', 'critic_residual'})]:
+            with self.subTest(placement=placement):
+                net = ActorCriticRNN(17, dict(cfg, SRU_RESIDUAL_PLACEMENT=placement))
+                expanded = transplant(net.init(key, hidden, inputs), params, names)
+                new_h, new_pi, new_v = net.apply(expanded, hidden, inputs)
+                for a, b in ((h, new_h), (pi.logits, new_pi.logits), (v, new_v)):
+                    np.testing.assert_array_equal(a, b)
+                count = sum(x.size for name in names for x in jax.tree_util.tree_leaves(expanded['params'][name]))
+                self.assertEqual(count, 8 * 16**2 + 4 * 16)
+
+    def test_actor_skip_starts_equivalent_and_learns(self):
+        from symbolic_world_view import transplant
+
+        cfg = dict(LAYER_SIZE=16, SRU_GRU=True, GRU_CONCAT_OBSERVATION=True)
+        old = ActorCriticRNN(17, cfg)
+        new = ActorCriticRNN(17, dict(cfg, SRU_ACTOR_SKIP=True))
+        key = jax.random.PRNGKey(17)
+        inputs = (jax.random.normal(key, (4, 2, 19)),
+                  jnp.zeros((4, 2), bool).at[1, 0].set(True))
+        hidden = initialize_recurrent_carry(2, cfg)
+        params = old.init(key, hidden, inputs)
+        expanded = transplant(new.init(key, hidden, inputs), params, 'actor_skip')
+        h, pi, v = old.apply(params, hidden, inputs)
+        new_h, new_pi, new_v = new.apply(expanded, hidden, inputs)
+        for a, b in ((h, new_h), (pi.logits, new_pi.logits), (v, new_v)):
+            np.testing.assert_array_equal(a, b)
+        grad = jax.grad(lambda p: new.apply(p, hidden, inputs)[1].logits[..., 0].sum())(expanded)
+        self.assertGreater(float(jnp.linalg.norm(grad['params']['actor_skip']['kernel'])), 0.)
+
     def test_identity_transfer_and_learnable_candidate(self):
         config = {'LAYER_SIZE': 16, 'GRU_CONCAT_OBSERVATION': True}
         key = jax.random.PRNGKey(19)

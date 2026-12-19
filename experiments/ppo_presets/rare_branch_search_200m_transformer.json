@@ -1,0 +1,67 @@
+{
+  "name": "rare_branch_search_200m_transformer",
+  "seed": 131,
+  "architectures": [
+    {
+      "name": "gru",
+      "train_gpu": 3,
+      "train_gpus": [
+        3,
+        4,
+        5,
+        6
+      ],
+      "evaluation_gpu": 3
+    }
+  ],
+  "checkpoint_milestones": [
+    10000000,
+    25000000,
+    50000000,
+    100000000,
+    150000000
+  ],
+  "rewards": {
+    "death_penalty": 4.0,
+    "lava_penalty": 0.0,
+    "diamond_reward": 1.0,
+    "plant_reward": 1.0
+  },
+  "ppo": {
+    "num_envs": 256,
+    "num_steps": 64,
+    "num_minibatches": 8,
+    "update_epochs": 4,
+    "layer_size": 256,
+    "lr": 0.0002,
+    "anneal_lr": true,
+    "gamma": 0.997,
+    "gae_lambda": 0.8,
+    "clip_eps": 0.2,
+    "ent_coef": 0.01,
+    "vf_coef": 0.5,
+    "max_grad_norm": 1.0,
+    "optimistic_resets": false,
+    "gru_concat_observation": true,
+    "motion_inputs": true,
+    "lr_horizon_timesteps": 200000000,
+    "branch_search": "transformer",
+    "branch_model": "/home/synaderi/Craftax_Baselines/concept_mapping/runs/rare_branch_search_200m/transformer.msgpack"
+  },
+  "budget": {
+    "max_steps": 199999488,
+    "max_hours": 120,
+    "evaluation_reserve_minutes": 60
+  },
+  "evaluation": {
+    "common_checkpoints": {},
+    "common_episodes": 128,
+    "final_episodes": 1024,
+    "batch": 32,
+    "seed": 2026120603,
+    "temperatures": [
+      1.0
+    ],
+    "defer_until_training_complete": true
+  }
+}

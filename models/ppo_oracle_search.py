@@ -4,28 +4,26 @@ import functools
 import jax
 import jax.numpy as jnp
 from models.symbolic_ez import mctx
+from models.oracle_search import simulator_root, simulate_edge
 
 
 def make_recurrent(network,env):
     def recurrent(params,key,actions,embedding):
-        state,finished=embedding['state'],embedding['terminal']
-        obs,next_state,reward,done,_=jax.vmap(env.step,in_axes=(0,0,0,None))(
-            jax.random.split(key,len(actions)),state,actions,env.default_params)
-        next_state=jax.tree_util.tree_map(lambda old,new:jnp.where(
-            finished.reshape((len(actions),)+(1,)*(old.ndim-1)),old,new),state,next_state)
-        terminal=finished|done
+        obs,reward,child=simulate_edge(env,actions,embedding)
+        terminal=child['terminal']
         policy,value=network.apply(params,obs)
-        return mctx.RecurrentFnOutput(reward=jnp.where(finished,0.,reward),
+        return mctx.RecurrentFnOutput(reward=reward,
             discount=.99*(1-terminal),prior_logits=jnp.where(terminal[:,None],0.,policy.logits),
-            value=jnp.where(terminal,0.,value)),dict(state=next_state,terminal=terminal)
+            value=jnp.where(terminal,0.,value)),child
     return recurrent
 
 
 def search(network,params,env,state,obs,key,simulations=32,max_depth=5,candidates=8,gumbel_scale=1.):
     policy,value=network.apply(params,obs)
+    key,embedding=simulator_root(state,key,obs.shape[0])
     result=mctx.gumbel_muzero_policy(params,key,
         mctx.RootFnOutput(prior_logits=policy.logits,value=value,
-            embedding=dict(state=state,terminal=jnp.zeros(obs.shape[0],bool))),
+            embedding=embedding),
         make_recurrent(network,env),num_simulations=simulations,max_depth=max_depth,
         max_num_considered_actions=min(simulations,candidates,17),gumbel_scale=gumbel_scale,
         qtransform=functools.partial(mctx.qtransform_completed_by_mix_value,rescale_values=False))

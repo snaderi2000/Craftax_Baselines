@@ -162,6 +162,10 @@ def main():
             'RECOVERY_BANK','RECOVERY_PROBABILITY','RESET_SEED_BANK','RESUME_RESET_OPTIMIZER','POLICY_TEMPERATURE','MAP_EMBEDDING_SIZE','MAP_GLOBAL_READOUT',
             'MAP_LANDMARKS','MAP_WARMSTART_CROP_FROM','MAP_FULL_TERRAIN','MAP_SINGLE_READOUT','MAP_INTERNAL_CROP','MAP_PATCH_MLP','MAP_SPATIAL_REGIONS','DATA_PARALLEL_DEVICES','RESET_GRU_EVERY_STEP','GRU_CONCAT_OBSERVATION','WORLD_VIEW','LOCAL_POLICY_INIT','MOTION_INPUTS','MAP_SURVIVAL_FEATURES','NEURAL_MAP_CHANNELS','NEURAL_MAP_RESET_EVERY_STEP')
         cfg.update({k:supplied[k] for k in allowed if k in supplied})
+        cfg.update({k:supplied[k] for k in ('ACTION_EFFECT_MODE','EFFECT_LOSS_COEF','EFFECT_RULE_INIT','EFFECT_AUX_ONLY') if k in supplied})
+        cfg['VERIFIED_PLANNER'] = supplied.get('VERIFIED_PLANNER', False)
+        cfg.update({k:supplied[k] for k in ('BRANCH_SEARCH','BRANCH_MODEL') if supplied.get(k)})
+        cfg['MECHANICS_GUIDANCE'] = supplied.get('MECHANICS_GUIDANCE', 'none')
         cfg['MAP_FINE_SHORTCUT'] = supplied.get('MAP_FINE_SHORTCUT', False)
         cfg['MAP_BOARD_ONLY'] = supplied.get('MAP_BOARD_ONLY', False)
         cfg['MAP_COVERAGE_BONUS'] = supplied.get('MAP_COVERAGE_BONUS', 0.)
@@ -262,6 +266,10 @@ def main():
     assert int(state.step)==original_optimizer_steps+expected_updates*cfg['UPDATE_EPOCHS']*cfg['NUM_MINIBATCHES'], f'Incorrect optimizer resume: {state.step}'
     assert all(np.isfinite(np.asarray(x)).all() for x in jax.tree_util.tree_leaves(state.params))
     assert all(np.isfinite(np.asarray(x)).all() for x in jax.tree_util.tree_leaves(state.opt_state))
+    if cfg.get('VERIFIED_PLANNER') or cfg.get('BRANCH_SEARCH'):
+        discrepancy = float(np.max(result['metric']['training/planner_ratio_error']))
+        assert discrepancy < 0.001, discrepancy
+        memory_report['max_preupdate_ratio_error'] = discrepancy
     if cfg.get('SRU_GRU') and args.resume_checkpoint:
         from flax.core import unfreeze
         from flax.traverse_util import flatten_dict
@@ -276,8 +284,17 @@ def main():
         if int(state.step) <= warmup_minibatches(cfg):
             assert not updated, 'Pretrained parameters changed during SRU warmup'
         else:
-            assert {'Dense_0', 'ScannedRNN_0', 'Dense_1', 'Dense_4'} <= updated, updated
+            heads = {'actor_head','critic_head','memory_input'} if cfg.get('SRU_RESIDUAL_ACTOR_CRITIC') else {'Dense_1','Dense_4'}
+            assert {'Dense_0', 'ScannedRNN_0'} | heads <= updated, updated
         memory_report.update(sru_gate_updated=True, sru_updated_pretrained_groups=sorted(updated))
+        placement = cfg.get('SRU_RESIDUAL_PLACEMENT')
+        if placement and int(state.step) > warmup_minibatches(cfg):
+            groups = ('encoder_residual',) if placement == 'encoder' else ('actor_residual', 'critic_residual')
+            for group in groups:
+                path = ('params', group, 'project', 'kernel')
+                previous = before.get(path, np.zeros_like(after[path]))
+                assert np.any(np.asarray(after[path]) != previous), f'{group} did not train'
+            memory_report['trained_residual_groups'] = list(groups)
         if cfg.get('SRU_MAP_COEF', 0.) > 0:
             decoder_steps = int(source_state.get('decoder', {}).get('step', 0))
             assert int(state.decoder.step) == decoder_steps + expected_updates * cfg['NUM_MINIBATCHES'] * cfg['UPDATE_EPOCHS']
@@ -391,7 +408,7 @@ def main():
         variables=state.params.get('params',state.params)
         assert variables['Dense_0']['kernel'].shape[0]==1364, 'Motion suffix did not reach the network'
         assert recurrent, 'Motion inputs require the recurrent trainer'
-        memory_report.update(motion_inputs=True,observation_size=5462 if cfg.get('WORLD_VIEW') else 1364,explicit_odometry=True)
+        memory_report.update(motion_inputs=True,observation_size=result['runner_state'][2].shape[-1],explicit_odometry=True)
         if cfg.get('SRU_FAILURE_REPLAY'):
             replay = result['runner_state'][1]
             np.testing.assert_array_equal(replay.failures[0], state.replay_failures)
@@ -416,6 +433,13 @@ def main():
         assert float(np.abs(np.asarray(neural_carry[1])).max())>0
         assert int(np.asarray(neural_carry[2]).sum())>0
         memory_report.update(neural_map_channels=cfg['NEURAL_MAP_CHANNELS'],neural_map_nonzero=True)
+    if cfg.get('SRU_PRACTICE_BANK'):
+        metrics=result['metric']
+        starts=int(np.asarray(metrics['practice/all_starts']).sum())
+        bank_starts=int(np.asarray(metrics['practice/bank_starts']).sum())
+        near_starts=int(np.asarray(metrics['practice/near_starts']).sum())
+        assert starts>=cfg['NUM_ENVS'] and 0<bank_starts<starts and 0<=near_starts<=bank_starts
+        memory_report.update(practice_all_starts=starts,practice_bank_starts=bank_starts,practice_near_starts=near_starts)
     out=args.out.resolve();out.mkdir(parents=True,exist_ok=True)
     cfg['ARCHITECTURE']=args.architecture
     (out/'config.json').write_text(json.dumps(cfg,indent=2)+'\n')
